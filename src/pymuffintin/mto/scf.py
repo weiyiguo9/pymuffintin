@@ -83,6 +83,7 @@ class NmtoScfSettings:
     mixing_kind: Literal["linear", "pulay"]
     mixing_history: int | None
     matrix_angular_order: int
+    xc_angular_order: int | None = None
     k_shift: tuple[float, float, float] = (0.0, 0.0, 0.0)
     l_max: int = 2
     temperature: float = 0.02
@@ -125,6 +126,8 @@ class NmtoScfSettings:
             raise ValueError("periodic USW reference energy must be negative")
         if self.matrix_angular_order <= 0:
             raise ValueError("matrix angular quadrature order must be positive")
+        if self.xc_angular_order is not None and self.xc_angular_order <= 0:
+            raise ValueError("XC angular quadrature order must be positive")
         if self.mixing_kind not in ("linear", "pulay"):
             raise ValueError("NMTO mixing kind must be linear or pulay")
         if self.mixing_kind == "pulay" and (
@@ -186,6 +189,10 @@ class NmtoScfSettings:
             lattice_sum_radius=float(nmto["lattice-sum-radius"]),
             reference_energy=float(nmto["reference-energy"]),
             matrix_angular_order=int(nmto["matrix-angular-order"]),
+            xc_angular_order=(
+                int(nmto["xc-angular-order"])
+                if "xc-angular-order" in nmto else None
+            ),
             reference_potential=str(nmto.get("reference-potential", "spherical-mt")),
             potential_radius_scale=float(nmto.get("potential-radius-scale", 1.0)),
             potential_radii=(
@@ -661,6 +668,7 @@ def run_nmto_scf(
                 native,
                 density if root else None,
                 settings.xc,
+                angular_order=settings.xc_angular_order,
                 parallel=parallel,
                 timing=timing,
             )

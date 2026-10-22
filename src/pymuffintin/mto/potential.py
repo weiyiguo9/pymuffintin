@@ -60,6 +60,7 @@ def build_nmto_potential(
     density: object | None,
     xc: str,
     *,
+    angular_order: int | None = None,
     parallel: NmtoParallel | None = None,
     timing: PhaseTiming | None = None,
 ) -> object | None:
@@ -67,7 +68,9 @@ def build_nmto_potential(
 
     if parallel is None:
         started = perf_counter()
-        potential = native.build_regional_potential(density, xc=xc)
+        potential = native.build_regional_potential(
+            density, xc=xc, angular_order=angular_order
+        )
         _record_timing(timing, "potential", started, parallel)
         return potential
 
@@ -77,7 +80,9 @@ def build_nmto_potential(
     started = perf_counter()
     with parallel.local_stage():
         if root:
-            prepared = native.prepare_scf_potential_blocks(density, xc)
+            prepared = native.prepare_scf_potential_blocks(
+                density, xc, angular_order=angular_order
+            )
             exported = prepared.export_xc_inputs()
     scalars = parallel.comm.bcast(
         None
@@ -85,7 +90,7 @@ def build_nmto_potential(
         else {
             "functional": exported["functional"],
             "angular_basis": exported["angular_basis"],
-            "angular_point_count": exported["angular_point_count"],
+            "angular_order": exported["angular_order"],
             "output_l_max": exported["output_l_max"],
             "output_lm_count": exported["output_lm_count"],
             "is_point_weight": exported["is_point_weight"],
@@ -161,7 +166,7 @@ def build_nmto_potential(
                 charge_channels,
                 input_l_max,
                 scalars["output_l_max"],
-                scalars["angular_point_count"],
+                scalars["angular_order"],
                 local_start,
                 mt_potential[global_start:global_stop],
                 mt_integrands[global_start:global_stop],

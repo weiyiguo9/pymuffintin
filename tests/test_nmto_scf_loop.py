@@ -51,6 +51,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
             return SimpleNamespace(density=lambda: density)
 
     calls = []
+    potential_angular_orders = []
 
     def evaluate_total_energy(
         built_potential,
@@ -91,6 +92,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
     )
 
     def scheduled_potential(native, input_density, xc, **kwargs):
+        potential_angular_orders.append(kwargs["angular_order"])
         return build_potential(input_density, xc) if root else None
 
     def scheduled_core(native, station, built_potential, **kwargs):
@@ -122,6 +124,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
             mixing_kind=mixing_kind,
             mixing_history=8 if mixing_kind == "pulay" else None,
             matrix_angular_order=8,
+            xc_angular_order=17,
             symmetry=False,
         ),
     )
@@ -140,6 +143,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
         return
 
     assert native_calls == {"potential": 2, "core": 2, "mixer": 1, "mix": 1}
+    assert potential_angular_orders == [17, 17]
     assert {phase for _, phase, _ in timings} >= {"nmto", "energy", "mix"}
     assert all(np.isfinite(seconds) and seconds >= 0 for _, _, seconds in timings)
     assert result.iterations == 2

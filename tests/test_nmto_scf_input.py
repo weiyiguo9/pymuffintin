@@ -181,6 +181,7 @@ reciprocal-cutoff = 12.6
 lattice-sum-radius = 16.0
 reference-energy = -1.0
 matrix-angular-order = 8
+xc-angular-order = 17
 """.strip()
         + "\n"
     )
@@ -218,6 +219,7 @@ matrix-angular-order = 8
     assert prepared.settings.symmetry is True
     assert prepared.symmetry_dataset is not None
     assert prepared.settings.energy_mesh == (-0.1, 0.4)
+    assert prepared.settings.xc_angular_order == 17
     assert prepared.field_layout.g_vectors == [[0, 0, 0]]
     assert len(prepared.core_station) == 2
 
@@ -278,6 +280,7 @@ def test_settings_read_the_omt_keys_from_a_task() -> None:
             "lattice-sum-radius": 16.0,
             "reference-energy": -1.0,
             "matrix-angular-order": 8,
+            "xc-angular-order": 17,
             "reference-potential": "omt",
             "potential-radius-scale": 1.2,
             "potential-radii": {"C": 1.75},
@@ -287,12 +290,15 @@ def test_settings_read_the_omt_keys_from_a_task() -> None:
     assert settings.reference_potential == "omt"
     assert settings.potential_radius_scale == 1.2
     assert settings.potential_radii == {"C": 1.75}
+    assert settings.xc_angular_order == 17
     del task["nmto"]["reference-potential"]
     del task["nmto"]["potential-radius-scale"]
     del task["nmto"]["potential-radii"]
+    del task["nmto"]["xc-angular-order"]
     default = NmtoScfSettings.from_task(task)
     assert default.reference_potential == "spherical-mt"
     assert default.potential_radii is None
+    assert default.xc_angular_order is None
 
 
 def test_potential_sphere_radii_default_to_the_hard_spheres_and_are_validated() -> None:

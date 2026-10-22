@@ -16,6 +16,22 @@ from pymuffintin.mto.scf import _current_radials
 from pymuffintin.mto.usw import RealHarmonic
 
 
+def test_serial_potential_passes_xc_angular_order_to_native() -> None:
+    density = object()
+    potential = object()
+    calls = []
+
+    def build_regional_potential(input_density, *, xc, angular_order):
+        calls.append((input_density, xc, angular_order))
+        return potential
+
+    native = SimpleNamespace(build_regional_potential=build_regional_potential)
+    actual = build_nmto_potential(native, density, "pbe", angular_order=17)
+
+    assert actual is potential
+    assert calls == [(density, "pbe", 17)]
+
+
 def test_native_carbon_blocks_match_serial() -> None:
     mt = pytest.importorskip("libmuffintin")
     comm = pytest.importorskip("mpi4py.MPI").COMM_WORLD
@@ -50,11 +66,15 @@ def test_native_carbon_blocks_match_serial() -> None:
                     structure, layout, xc="lda-pw92", free_atom_controls=controls
                 )
                 density = mt.CheckpointPhysics(start.checkpoint).restart_density()
-                reference = mt.build_regional_potential(density, "pbe")
+                reference = mt.build_regional_potential(
+                    density, "pbe", angular_order=17
+                )
                 reference_core = station.solve(reference)
                 reference_radials, reference_jets = _current_radials(inp, reference, channels)
 
-        potential = build_nmto_potential(mt, density, "pbe", parallel=parallel, timing=timing)
+        potential = build_nmto_potential(
+            mt, density, "pbe", angular_order=17, parallel=parallel, timing=timing
+        )
         core = solve_nmto_core(mt, station, potential, parallel=parallel, timing=timing)
         radials, jets, zero = sample_nmto_radials(
             mt, potential, inp.radial_equations, settings.energy_mesh, settings.l_max,

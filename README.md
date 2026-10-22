@@ -143,6 +143,7 @@ reciprocal-cutoff = 12.6
 lattice-sum-radius = 16.0
 reference-energy = -1.0
 matrix-angular-order = 8
+# xc-angular-order = 29  # optional Lebedev algebraic exactness degree
 ```
 
 These are example settings, not converged diamond parameters. The reference
@@ -153,7 +154,12 @@ norms. There is no sampled-overlap remapping or nonpositive-mode clipping.
 The Hamiltonian receives the nonconstant interstitial and nonspherical MT
 potential matrix before solving bands and occupations, including the spherical
 potential acting on inactive free partial waves. `matrix-angular-order`
-controls sphere quadrature. Select `[task.scf.mixing] kind = "linear"` or
+controls the NMTO matrix sphere quadrature. The optional
+`xc-angular-order` selects the regional muffin-tin XC Lebedev algebraic
+exactness degree; an explicit value must be supported and is not rounded.
+When omitted, native XC chooses a rule from the output angular basis. This is
+separate from `angular-points` used for the atomic-start grid. Select
+`[task.scf.mixing] kind = "linear"` or
 `"pulay"`; Pulay also requires `history`. Both retain the specified `beta`.
 
 ### Production recipe
