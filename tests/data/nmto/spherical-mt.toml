@@ -1,0 +1,45 @@
+format = "libmuffintin-input"
+version = 3
+checkpoint = "diamond.toml"
+
+[workflow]
+tasks = ["scf"]
+
+[task.scf]
+kind = "dft-scf"
+electron-count = 12
+
+[task.scf.k-mesh]
+mesh = [2, 2, 2]
+
+[task.scf.basis]
+l-max = 1
+
+[task.scf.basis.channels.C]
+core = ["1s"]
+
+[task.scf.occupations]
+temperature = 0.02
+
+[task.scf.xc]
+kind = "lda-pw92"
+
+[task.scf.mixing]
+kind = "linear"
+beta = 0.3
+
+# Preserve the first iteration and continue mixing to the regression
+# stopping criteria below. These are not material convergence settings.
+[task.scf.convergence]
+max-iterations = 60
+energy-tolerance = 1.0
+density-tolerance = 1.0
+
+[task.scf.nmto]
+energy-mesh = [-0.35, 0.25, 0.85]
+reciprocal-cutoff = 9.0
+lattice-sum-radius = 7.0
+reference-energy = -1.0
+matrix-angular-order = 4
+xc-angular-order = 17
+reference-potential = "spherical-mt"

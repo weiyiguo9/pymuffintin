@@ -1,0 +1,43 @@
+# Periodic FP-NMTO regression fixtures
+
+These are regression inputs and outputs, not converged material predictions.
+The reference pair is pymuffintin `c65361493bb14d0d54525005c623ee9d9a3dfb86`
+and libmuffintin `f79d2ceeb3f24bbd2961af637466254523938d76` (release,
+`fft-fftw`). Both routes use the original masked interstitial projection.
+
+## Diamond
+
+`diamond.toml.gz` is the native V2 checkpoint of a neutral carbon atomic
+superposition. It fixes the initial density as well as the geometry. Both
+Input-V3 tasks refer to the decompressed `diamond.toml` next to the task.
+[The input helper](../../test_nmto_baseline.py) stages both in a temporary
+directory. The hard spheres have radius 1.4 bohr. Only the OMT task extends
+them to 1.75 bohr, beyond half the nearest-neighbour distance of 2.919 bohr.
+
+Each `<route>-mpi<ranks>.npz` comes from a separate call to `run_nmto_scf`
+with that many MPI ranks. Compare like rank counts. The first history row
+is the single step on the unchanged atomic density; later rows include
+mixing. Both tasks reached their short-run stopping criteria on step four.
+The last `E_tot` is the SCF reference in Ha per primitive cell.
+
+| Keys | Contents and leading axes |
+|---|---|
+| `k_fractional`, `k_weights` | Irreducible points and weights in solver order |
+| `V_0`, `E_tot`, `density_rms` | Reference constant (Ha), total energy and native density residual by iteration |
+| `N_rep`, `N_occ`, `N_total` | Valence count **before** scaling, occupied valence count and normalized output including core (electrons/cell), by iteration |
+| `jets.*` | All `BoundaryJets` fields by iteration, in site and real-harmonic order |
+| `H_ref`, `S_ref`, `delta_H` | Nonorthogonal matrices by iteration and k point, before adding the Hermitian correction to the reference Hamiltonian |
+| `antihermitian` | Frobenius norm of the correction minus its adjoint **before** projection, by iteration and k point |
+| `eigenvalues` | Corrected band energies (Ha) by iteration and k point |
+| `radial.<site>.<l>.*`, `omt.*` | First-step radial constructor inputs and, for OMT, shell reference and fit diagnostics, without an iteration axis |
+
+## Continuity
+
+`continuity.npz` holds observations, not zero-jump targets. The three-node
+periodic probe in [the test module](../../test_nmto_baseline.py) solves a
+nonzero well with a smooth join to zero, independently of the shell fit.
+For each of `schroedinger` and `scalar-koelling-harmon`, `.samples` indexes
+boundary (1.0, 1.5 bohr), side (inner, outer), then distance (1–5 steps
+of 0.001 bohr). The two one-sided quartics exclude the boundary point.
+`.jumps` stores outer minus inner limits of density and its first and second
+radial derivatives, in atomic units, at each boundary.
