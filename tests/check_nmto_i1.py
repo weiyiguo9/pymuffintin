@@ -1,4 +1,4 @@
-"""G-FPNMTO-I1: interstitial mean and frozen diamond bands, not a pytest run."""
+"""G-FPNMTO-I1v2: interstitial mean and frozen diamond bands, not a pytest run."""
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -142,12 +142,12 @@ def _peak(label: str, difference: np.ndarray) -> float:
 
 
 def main() -> None:
-    print("G-FPNMTO-I1, class A. Q1: |V_0 - C| <= 1e-14 Ha.")
+    print("G-FPNMTO-I1v2, class A. Q1: |V_0 - C| <= 1e-14 Ha.")
     print("Q2: diamond field cutoffs (G_1, G_2, G_ref) in bohr^-1:", FIELD_CUTOFFS)
     print("Max over all k and 4+4 bands, errors against each spectrum's own G_ref:")
     print("raw(G_1) error <= 0.5 * masked(G_1) error; raw(G_2) error <= 0.5 meV.")
     print("Raw vs masked at G_ref is record only: criterion 3 withdrawn by user")
-    print("decision of 2026-12-20 (harness evd-0028). No energy alignment.")
+    print("decision of 2026-12-20 (harness evt-0101). No energy alignment.")
     if not _constant_field_error() <= 1e-14:
         raise SystemExit("DIGIT / FAIL: Q1")
     with TemporaryDirectory() as directory:

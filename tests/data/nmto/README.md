@@ -17,7 +17,7 @@ them to 1.75 bohr, beyond half the nearest-neighbour distance of 2.919 bohr.
 The frozen spherical-MT and OMT tasks use the same starting density,
 three energy nodes and three irreducible k points.
 
-## Class-A interstitial replay
+## Class-A interstitial replay (`G-FPNMTO-I1v2`)
 
 Run `python tests/check_nmto_i1.py` from the checkout root with the
 version-1 raw export (libmuffintin `03e4fc1`). The constant-field check
@@ -41,7 +41,8 @@ density. Each projection is compared to its own finest spectrum.
 | Raw bands at 24 versus 40 | 0.5 meV |
 | Raw versus masked bands at 40 | Record only |
 
-The user withdrew criterion 3 on 2026-12-20 (harness `evd-0028`).
+The original `G-FPNMTO-I1` failed criterion 3 (harness `evd-0028`).
+The user withdrew that criterion on 2026-12-20 (harness `evt-0101`).
 For the worst level, the masked result approached the raw reference
 roughly as $1/G$: 656, 191 and 118 meV at 7, 24 and 40 inverse bohr.
 The 1.0 meV bound was therefore out of reach on this ladder.
