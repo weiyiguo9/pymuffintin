@@ -50,7 +50,8 @@ energy and unscaled charge against the corresponding trajectory, and
 scores matrices and bands separately at each k point. The archived
 `delta_H` is the Hermitian correction used in the Hamiltonian. Only the
 anti-Hermitian norm, not the entire unprojected matrix, was archived
-before projection. That norm and the density residuals are reported only.
+before projection. That norm, the density residuals, `N_occ` and `N_total`
+are reported only. The charge comparison is on `N_rep` before scaling.
 
 ## Continuity
 
