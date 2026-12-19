@@ -33,9 +33,10 @@ The last `E_tot` is the SCF reference in Ha per primitive cell.
 
 ## Class-R replay
 
-Use the pre-upgrade solver at pymuffintin `5087a28` with the pinned native
-build above and one thread per rank. Run from the checkout root. This
-standalone comparison is not collected by pytest.
+`check_nmto_r1.py` and the four `*-mpi*.npz` trajectories describe the
+masked route and are valid only through pymuffintin `5087a28`. Run from
+that checkout root with the pinned native build above and one thread per
+rank. This standalone comparison is not collected by pytest.
 For the radial refactor, append `--check-radials` to the script invocation
 to include the first-step radial samples and OMT fit.
 
