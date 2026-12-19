@@ -4,19 +4,18 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from time import perf_counter
-from typing import TYPE_CHECKING, Sequence
+from typing import Mapping, Sequence
 
 import numpy as np
 
 from ..contracts import FloatArray
 from .density import ScalarRadialSamples
+from .full_potential import PotentialSamples, sample_potential_fields
 from .kink import BoundaryJets
-from .parallel import NmtoParallel, PhaseTiming, record_duration
+from .omt import OmtShellReference, fit_omt_shells
+from .parallel import NmtoParallel, PhaseTiming, record_duration, timed_phase
+from .shell import continuation_jets, exponential_mesh, exponential_mesh_count, free_continuation
 from .usw import RealHarmonic
-
-if TYPE_CHECKING:
-    from .full_potential import PotentialSamples
-    from .omt import OmtShellReference
 
 
 _MT_RADIAL_BLOCK_SIZE = 32
@@ -311,395 +310,225 @@ def solve_nmto_core(
     return core
 
 
+def interstitial_reference_constant(exported: Mapping[str, object]) -> float:
+    """Return the regional spherical-MT constant (the masked G=0 coefficient)."""
+    vectors = np.asarray(exported["g_vectors"])
+    zero = np.flatnonzero(np.all(vectors == 0, axis=1))
+    if len(zero) != 1:
+        raise ValueError("current potential must contain exactly one interstitial G=0")
+    return float(np.asarray(exported["components"])[0, zero[0]].real)
+
+
+def fit_omt_radial_wells(
+    lattice: FloatArray,
+    hard_radii: FloatArray,
+    potential_radii: FloatArray,
+    increments: FloatArray,
+    samples: PotentialSamples,
+) -> tuple[OmtShellReference, list[FloatArray], list[FloatArray]]:
+    """Fit the tails to sampled fields and extend the pinned radial potentials."""
+    meshes = []
+    knots = []
+    for site, radii in enumerate(samples.radii):
+        first, increment = float(radii[0]), float(increments[site])
+        count = len(radii)
+        hard, outer = float(hard_radii[site]), float(potential_radii[site])
+        extended = exponential_mesh_count(first, increment, outer) if outer > hard else count
+        if extended < count:
+            raise ValueError("potential sphere radius lies inside the native mesh")
+        mesh = exponential_mesh(first, increment, extended)
+        if abs(mesh[count - 1] - hard) > 1.0e-8 * max(1.0, hard):
+            raise ValueError(
+                f"site {site}: native mesh radius {mesh[count - 1]!r} differs from "
+                f"the hard-sphere radius {hard!r}"
+            )
+        meshes.append(mesh)
+        knots.append(mesh[count - 1 :])
+
+    sites = range(len(meshes))
+    reference = fit_omt_shells(
+        lattice=lattice,
+        centers=samples.site_centers,
+        hard_radii=hard_radii,
+        potential_radii=potential_radii,
+        shell_knots=knots,
+        hard_sphere_values=np.asarray([values[-1] for values in samples.spherical]),
+        interstitial_points=samples.interstitial_points,
+        interstitial_values=samples.interstitial_values,
+        interstitial_weights=np.full(len(samples.interstitial_values), samples.volume_weight),
+        sphere_points=np.concatenate([samples.sphere_points(site) for site in sites]),
+        sphere_residuals=np.concatenate([
+            (samples.full_potential[site] - samples.spherical[site][:, None]).reshape(-1)
+            for site in sites
+        ]),
+        sphere_weights=np.concatenate([samples.sphere_weights(site) for site in sites]),
+    )
+    wells = [
+        np.concatenate((interior, reference.constant + reference.shell_values[site][1:]))
+        for site, interior in enumerate(samples.spherical)
+    ]
+    return reference, meshes, wells
+
+
+def solve_nmto_radials(
+    native: object,
+    radial_equations: Sequence[str],
+    energy_mesh: Sequence[float],
+    channels: tuple[RealHarmonic, ...],
+    hard_radii: FloatArray,
+    meshes: Sequence[FloatArray],
+    increments: FloatArray,
+    wells: Sequence[FloatArray],
+    *,
+    reference: OmtShellReference | None = None,
+    parallel: NmtoParallel | None = None,
+    timing: PhaseTiming | None = None,
+) -> tuple[dict[tuple[int, int], ScalarRadialSamples], BoundaryJets]:
+    """Solve array-valued wells once per (site, l, energy), without regional objects.
+
+    Each task writes one row of seven native boundary data and one contiguous
+    radial span. Only the OMT reference continues the solution back to the
+    hard sphere, including its nonrelativistic flux match on shell-less sites.
+    """
+    energies = np.asarray(energy_mesh, dtype=np.float64)
+    angular_momenta = sorted({channel.l for channel in channels})
+    pairs = [(site, l) for site in range(len(meshes)) for l in angular_momenta]
+    counts = np.repeat([len(meshes[site]) for site, _ in pairs], len(energies))
+    offsets = np.cumsum(np.r_[0, counts])
+    task_count = len(counts)
+    allocate = np.empty if parallel is None else parallel.shared_array
+    large = allocate((offsets[-1],), np.float64)
+    small = allocate((offsets[-1],), np.float64)
+    inverse_mass = allocate((offsets[-1],), np.float64)
+    boundary = allocate((task_count, 7), np.float64)
+
+    with timed_phase("radial.solve", timing, parallel):
+        owned = range(task_count) if parallel is None else parallel.indices(task_count)
+        with nullcontext() if parallel is None else parallel.local_stage():
+            for task in owned:
+                pair, node = divmod(task, len(energies))
+                site, l = pairs[pair]
+                span = slice(offsets[task], offsets[task + 1])
+                native.solve_scalar_radial_block(
+                    wells[site], meshes[site][0], increments[site], site,
+                    radial_equations[site], l, energies[node],
+                    large[span], small[span], inverse_mass[span], boundary[task],
+                )
+        if parallel is not None:
+            spans = list(zip(offsets[:-1], offsets[1:], strict=True))
+            for array in (large, small, inverse_mass):
+                parallel.publish_blocks(array, spans)
+            parallel.publish(boundary)
+
+    radials = {}
+    by_site_l = {}
+    continuations = {}
+    for pair, (site, l) in enumerate(pairs):
+        start = pair * len(energies)
+        stop = start + len(energies)
+        span = slice(offsets[start], offsets[stop])
+        data = boundary[start:stop]
+        mesh = meshes[site]
+        shell_start = None
+        free = None
+        if reference is not None:
+            shell_start = len(mesh) - len(reference.shell_knots[site])
+            free = free_continuation(
+                l, energies - reference.constant, float(hard_radii[site]),
+                float(reference.potential_radii[site]), mesh[shell_start:], data[:, :6],
+            )
+            continuations[site, l] = free
+        else:
+            by_site_l[site, l] = data[:, :6]
+        shape = (len(energies), len(mesh))
+        radials[site, l] = ScalarRadialSamples(
+            mesh_radii=mesh,
+            large=large[span].reshape(shape),
+            small=small[span].reshape(shape),
+            boundary_values=data[:, 0] if free is None else free.boundary_values,
+            inverse_mass=inverse_mass[span].reshape(shape),
+            inverse_speed_of_light=float(data[0, 6]),
+            hard_radius=None if free is None else float(hard_radii[site]),
+            shell_start=shell_start,
+            shell_free_large=None if free is None else free.values,
+        )
+
+    columns = [(site, channel.l) for site in range(len(meshes)) for channel in channels]
+    if reference is not None:
+        jets = continuation_jets([continuations[key] for key in columns])
+    else:
+        rows = np.stack([by_site_l[key] for key in columns], axis=1)
+        jets = BoundaryJets(
+            potential_radii=np.repeat(hard_radii, len(channels)),
+            values=rows[:, :, 0],
+            radial_derivatives=rows[:, :, 1],
+            energy_derivatives=rows[:, :, 2],
+            energy_radial_derivatives=rows[:, :, 3],
+            inverse_masses=rows[:, :, 4],
+            energy_inverse_masses=rows[:, :, 5],
+        )
+    return radials, jets
+
+
 def sample_nmto_radials(
     native: object,
     potential: object | None,
     radial_equations: Sequence[str],
     energy_mesh: Sequence[float],
-    l_max: int,
-    muffin_tin_radii: FloatArray,
     channels: tuple[RealHarmonic, ...],
-    *,
-    parallel: NmtoParallel,
-    timing: PhaseTiming | None = None,
-) -> tuple[dict[tuple[int, int], ScalarRadialSamples], BoundaryJets, float]:
-    """Sample scalar radial tasks into node-shared arrays."""
-
-    root = parallel.rank == 0
-    exported = None
-    interstitial_zero = None
-    started = perf_counter()
-    with parallel.local_stage():
-        if root:
-            exported = native.prepare_scalar_radial_blocks(potential)
-            interstitial = potential.export_interstitial()
-            zero = np.flatnonzero(np.all(interstitial["g_vectors"] == 0, axis=1))
-            if len(zero) != 1:
-                raise ValueError(
-                    "current potential must contain exactly one interstitial G=0"
-                )
-            interstitial_zero = float(
-                np.real(interstitial["components"][0, zero[0]])
-            )
-    interstitial_zero = parallel.comm.bcast(interstitial_zero, root=0)
-    equations = parallel.comm.bcast(tuple(radial_equations) if root else None, root=0)
-    arrays = {
-        name: parallel.broadcast_array(exported[name] if root else None)
-        for name in (
-            "site_offsets",
-            "mesh_first",
-            "mesh_increment",
-            "mesh_count",
-            "mesh_radii",
-            "potential_values",
-        )
-    }
-    record_duration(timing, "radial.prepare", perf_counter() - started, parallel)
-
-    tasks = [
-        (site, l, energy_index)
-        for site in range(len(equations))
-        for l in range(l_max + 1)
-        for energy_index in range(len(energy_mesh))
-    ]
-    task_offsets = [0]
-    for site, _, _ in tasks:
-        task_offsets.append(task_offsets[-1] + int(arrays["mesh_count"][site]))
-    task_rows = [(task, task + 1) for task in range(len(tasks))]
-    radial_spans = [
-        (task_offsets[task], task_offsets[task + 1]) for task in range(len(tasks))
-    ]
-    large = parallel.shared_array((task_offsets[-1],), np.float64)
-    small = parallel.shared_array((task_offsets[-1],), np.float64)
-    inverse_mass = parallel.shared_array((task_offsets[-1],), np.float64)
-    boundary_jets = parallel.shared_array((len(tasks), 7), np.float64)
-    started = perf_counter()
-    with parallel.local_stage():
-        for task in parallel.indices(len(tasks)):
-            site, l, energy_index = tasks[task]
-            site_start = int(arrays["site_offsets"][site])
-            site_stop = int(arrays["site_offsets"][site + 1])
-            radial_start, radial_stop = radial_spans[task]
-            native.solve_scalar_radial_block(
-                arrays["potential_values"][site_start:site_stop],
-                arrays["mesh_first"][site],
-                arrays["mesh_increment"][site],
-                site,
-                equations[site],
-                l,
-                energy_mesh[energy_index],
-                large[radial_start:radial_stop],
-                small[radial_start:radial_stop],
-                inverse_mass[radial_start:radial_stop],
-                boundary_jets[task],
-            )
-    parallel.publish_blocks(large, radial_spans)
-    parallel.publish_blocks(small, radial_spans)
-    parallel.publish_blocks(inverse_mass, radial_spans)
-    parallel.publish_blocks(boundary_jets, task_rows)
-    record_duration(timing, "radial.solve", perf_counter() - started, parallel)
-
-    radial_samples = {}
-    by_site_l = {}
-    task = 0
-    for site in range(len(equations)):
-        count = int(arrays["mesh_count"][site])
-        mesh_start = int(arrays["site_offsets"][site])
-        mesh_stop = int(arrays["site_offsets"][site + 1])
-        mesh = arrays["mesh_radii"][mesh_start:mesh_stop]
-        for l in range(l_max + 1):
-            first = task
-            start = task_offsets[first]
-            task += len(energy_mesh)
-            stop = task_offsets[task]
-            radial_samples[site, l] = ScalarRadialSamples(
-                mesh_radii=mesh,
-                large=large[start:stop].reshape(len(energy_mesh), count),
-                small=small[start:stop].reshape(len(energy_mesh), count),
-                boundary_values=boundary_jets[first:task, 0],
-                inverse_mass=inverse_mass[start:stop].reshape(
-                    len(energy_mesh), count
-                ),
-                inverse_speed_of_light=float(boundary_jets[first, 6]),
-            )
-            by_site_l[site, l] = (
-                boundary_jets[first:task, :2],
-                boundary_jets[first:task, 2:4],
-                boundary_jets[first:task, 4],
-                boundary_jets[first:task, 5],
-            )
-
-    values = []
-    radial_derivatives = []
-    energy_derivatives = []
-    energy_radial_derivatives = []
-    inverse_masses = []
-    energy_inverse_masses = []
-    potential_radii = []
-    for site in range(len(equations)):
-        for channel in channels:
-            (
-                boundary_values,
-                boundary_energy,
-                boundary_inverse_mass,
-                boundary_energy_inverse_mass,
-            ) = by_site_l[site, channel.l]
-            values.append(boundary_values[:, 0])
-            radial_derivatives.append(boundary_values[:, 1])
-            energy_derivatives.append(boundary_energy[:, 0])
-            energy_radial_derivatives.append(boundary_energy[:, 1])
-            inverse_masses.append(boundary_inverse_mass)
-            energy_inverse_masses.append(boundary_energy_inverse_mass)
-            potential_radii.append(muffin_tin_radii[site])
-    jets = BoundaryJets(
-        potential_radii=np.asarray(potential_radii),
-        values=np.stack(values, axis=1),
-        radial_derivatives=np.stack(radial_derivatives, axis=1),
-        energy_derivatives=np.stack(energy_derivatives, axis=1),
-        energy_radial_derivatives=np.stack(energy_radial_derivatives, axis=1),
-        inverse_masses=np.stack(inverse_masses, axis=1),
-        energy_inverse_masses=np.stack(energy_inverse_masses, axis=1),
-    )
-    return radial_samples, jets, interstitial_zero
-
-
-def sample_omt_radials(
-    native: object,
-    potential: object | None,
-    radial_equations: Sequence[str],
-    energy_mesh: Sequence[float],
-    l_max: int,
-    channels: tuple[RealHarmonic, ...],
-    direct_lattice: FloatArray,
+    lattice: FloatArray,
     site_fractional: FloatArray,
-    muffin_tin_radii: FloatArray,
-    potential_sphere_radii: FloatArray,
+    hard_radii: FloatArray,
     angular_order: int,
     *,
+    omt_radii: FloatArray | None = None,
     parallel: NmtoParallel | None = None,
     timing: PhaseTiming | None = None,
 ) -> tuple[
-    OmtShellReference,
+    OmtShellReference | None,
     dict[tuple[int, int], ScalarRadialSamples],
     BoundaryJets,
     float,
     PotentialSamples | None,
 ]:
-    """Fit the overlapping-muffin-tin reference and solve its radial wells.
+    """Sample the regional potential once on root and distribute only radial arrays.
 
-    Rank zero reconstructs the full potential on the fixed quadrature, fits
-    the constant and the shell tails, and extends every site's exponential
-    mesh to its potential radius with the fitted tail appended to the exact
-    spherical average.  The native solver then integrates each ``(site, l,
-    energy)`` well on the extended mesh; the free continuation back to the
-    hard sphere supplies the kink jets and the shell functions.  The returned
-    constant replaces the interstitial ``G=0`` reference, and the raw
-    potential samples are returned on rank zero for the matrix corrections.
+    Passing OMT radii requests a fit even when all coincide with hard radii.
+    The full quadrature stays on root until matrix assembly.
     """
-
-    from .full_potential import sample_potential_fields
-    from .omt import fit_omt_shells
-    from .shell import (
-        continuation_jets,
-        exponential_mesh,
-        exponential_mesh_count,
-        free_continuation,
-    )
-
     root = parallel is None or parallel.rank == 0
-    hard = np.asarray(muffin_tin_radii, dtype=np.float64)
-    outer = np.asarray(potential_sphere_radii, dtype=np.float64)
-    energies = np.asarray(energy_mesh, dtype=np.float64)
-    site_count = len(hard)
-    equations = tuple(radial_equations)
-    reference = None
-    samples = None
-    scalars = None
-    extended_potentials = None
-    started = perf_counter()
-    stage = nullcontext() if parallel is None else parallel.local_stage()
-    with stage:
-        if root:
-            blocks = native.prepare_scalar_radial_blocks(potential)
-            export = potential.export_interstitial()
-            samples = sample_potential_fields(
-                direct_lattice, site_fractional, hard, channels, export, angular_order
-            )
-            site_offsets = np.asarray(blocks["site_offsets"], dtype=np.int64)
-            firsts = np.asarray(blocks["mesh_first"], dtype=np.float64)
-            increments = np.asarray(blocks["mesh_increment"], dtype=np.float64)
-            counts = np.asarray(blocks["mesh_count"], dtype=np.int64)
-            potential_values = np.asarray(blocks["potential_values"], dtype=np.float64)
-            extended_counts = []
-            knots = []
-            native_potentials = []
-            for site in range(site_count):
-                count = int(counts[site])
-                first = float(firsts[site])
-                increment = float(increments[site])
-                extended = (
-                    exponential_mesh_count(first, increment, float(outer[site]))
-                    if outer[site] > hard[site]
-                    else count
+    samples = reference = None
+    metadata = packed = None
+    phase = "radial.prepare" if omt_radii is None else "radial.reference"
+    with timed_phase(phase, timing, parallel):
+        with nullcontext() if parallel is None else parallel.local_stage():
+            if root:
+                exported = potential.export_interstitial()
+                samples = sample_potential_fields(
+                    lattice, site_fractional, hard_radii, channels, exported, angular_order
                 )
-                if extended < count:
-                    raise ValueError("potential sphere radius lies inside the native mesh")
-                mesh = exponential_mesh(first, increment, extended)
-                if abs(mesh[count - 1] - hard[site]) > 1.0e-8 * max(1.0, hard[site]):
-                    raise ValueError(
-                        f"site {site}: native mesh radius {mesh[count - 1]!r} differs from "
-                        f"the hard-sphere radius {hard[site]!r}"
+                increments = np.asarray(exported["mt_mesh_increment"], dtype=np.float64)
+                if omt_radii is None:
+                    constant = interstitial_reference_constant(exported)
+                    meshes = samples.radii
+                    wells = samples.spherical
+                else:
+                    reference, meshes, wells = fit_omt_radial_wells(
+                        lattice, hard_radii, omt_radii, increments, samples
                     )
-                extended_counts.append(extended)
-                knots.append(mesh[count - 1 :])
-                native_potentials.append(
-                    potential_values[int(site_offsets[site]) : int(site_offsets[site + 1])]
-                )
-            reference = fit_omt_shells(
-                lattice=np.asarray(direct_lattice, dtype=np.float64),
-                centers=samples.site_centers,
-                hard_radii=hard,
-                potential_radii=outer,
-                shell_knots=knots,
-                hard_sphere_values=np.asarray([values[-1] for values in native_potentials]),
-                interstitial_points=samples.interstitial_points,
-                interstitial_values=samples.interstitial_values,
-                interstitial_weights=np.full(
-                    len(samples.interstitial_values), samples.volume_weight
-                ),
-                sphere_points=np.concatenate(
-                    [samples.sphere_points(site) for site in range(site_count)]
-                ),
-                sphere_residuals=np.concatenate(
-                    [
-                        (
-                            samples.full_potential[site]
-                            - samples.spherical[site][:, None]
-                        ).reshape(-1)
-                        for site in range(site_count)
-                    ]
-                ),
-                sphere_weights=np.concatenate(
-                    [samples.sphere_weights(site) for site in range(site_count)]
-                ),
-            )
-            extended_potentials = np.concatenate(
-                [
-                    np.concatenate(
-                        (
-                            native_potentials[site],
-                            reference.constant + reference.shell_values[site][1:],
-                        )
-                    )
-                    if reference.has_shell(site)
-                    else native_potentials[site]
-                    for site in range(site_count)
-                ]
-            )
-            scalars = {
-                "firsts": firsts.tolist(),
-                "increments": increments.tolist(),
-                "counts": counts.tolist(),
-                "extended_counts": extended_counts,
-            }
-    if parallel is not None:
-        reference = parallel.comm.bcast(reference, root=0)
-        scalars = parallel.comm.bcast(scalars, root=0)
-        extended_potentials = parallel.broadcast_array(extended_potentials)
-    record_duration(timing, "radial.reference", perf_counter() - started, parallel)
+                    constant = reference.constant
+                if parallel is not None:
+                    splits = np.cumsum([len(mesh) for mesh in meshes])[:-1]
+                    metadata = (reference, constant, increments, splits)
+                    packed = np.stack((np.concatenate(meshes), np.concatenate(wells)))
+        if parallel is not None:
+            reference, constant, increments, splits = parallel.comm.bcast(metadata, root=0)
+            radii, values = parallel.broadcast_array(packed)
+            meshes = np.split(radii, splits)
+            wells = np.split(values, splits)
 
-    counts = scalars["counts"]
-    extended_counts = scalars["extended_counts"]
-    potential_offsets = np.cumsum((0, *extended_counts))
-    tasks = [
-        (site, l, energy_index)
-        for site in range(site_count)
-        for l in range(l_max + 1)
-        for energy_index in range(len(energies))
-    ]
-    task_offsets = [0]
-    for site, _, _ in tasks:
-        task_offsets.append(task_offsets[-1] + int(extended_counts[site]))
-    radial_spans = [
-        (task_offsets[task], task_offsets[task + 1]) for task in range(len(tasks))
-    ]
-    task_rows = [(task, task + 1) for task in range(len(tasks))]
-    if parallel is None:
-        large = np.zeros(task_offsets[-1])
-        small = np.zeros(task_offsets[-1])
-        inverse_mass = np.zeros(task_offsets[-1])
-        boundary_jets = np.zeros((len(tasks), 7))
-        owned = range(len(tasks))
-    else:
-        large = parallel.shared_array((task_offsets[-1],), np.float64)
-        small = parallel.shared_array((task_offsets[-1],), np.float64)
-        inverse_mass = parallel.shared_array((task_offsets[-1],), np.float64)
-        boundary_jets = parallel.shared_array((len(tasks), 7), np.float64)
-        owned = parallel.indices(len(tasks))
-    started = perf_counter()
-    stage = nullcontext() if parallel is None else parallel.local_stage()
-    with stage:
-        for task in owned:
-            site, l, energy_index = tasks[task]
-            radial_start, radial_stop = radial_spans[task]
-            native.solve_scalar_radial_block(
-                extended_potentials[
-                    int(potential_offsets[site]) : int(potential_offsets[site + 1])
-                ],
-                float(scalars["firsts"][site]),
-                float(scalars["increments"][site]),
-                site,
-                equations[site],
-                l,
-                float(energies[energy_index]),
-                large[radial_start:radial_stop],
-                small[radial_start:radial_stop],
-                inverse_mass[radial_start:radial_stop],
-                boundary_jets[task],
-            )
-    if parallel is not None:
-        parallel.publish_blocks(large, radial_spans)
-        parallel.publish_blocks(small, radial_spans)
-        parallel.publish_blocks(inverse_mass, radial_spans)
-        parallel.publish_blocks(boundary_jets, task_rows)
-    record_duration(timing, "radial.solve", perf_counter() - started, parallel)
-
-    kinetic_energies = energies - reference.constant
-    radial_samples: dict[tuple[int, int], ScalarRadialSamples] = {}
-    continuations = {}
-    task = 0
-    for site in range(site_count):
-        count = int(counts[site])
-        extended = int(extended_counts[site])
-        mesh = exponential_mesh(
-            float(scalars["firsts"][site]), float(scalars["increments"][site]), extended
-        )
-        for l in range(l_max + 1):
-            first = task
-            start = task_offsets[first]
-            task += len(energies)
-            stop = task_offsets[task]
-            continuation = free_continuation(
-                l,
-                kinetic_energies,
-                float(hard[site]),
-                float(outer[site]) if reference.has_shell(site) else float(hard[site]),
-                mesh[count - 1 :],
-                boundary_jets[first:task, :6],
-            )
-            continuations[site, l] = continuation
-            radial_samples[site, l] = ScalarRadialSamples(
-                mesh_radii=mesh,
-                large=large[start:stop].reshape(len(energies), extended),
-                small=small[start:stop].reshape(len(energies), extended),
-                boundary_values=continuation.boundary_values,
-                inverse_mass=inverse_mass[start:stop].reshape(len(energies), extended),
-                inverse_speed_of_light=float(boundary_jets[first, 6]),
-                hard_radius=float(hard[site]),
-                shell_start=count - 1,
-                shell_free_large=continuation.values,
-            )
-    jets = continuation_jets(
-        [continuations[site, channel.l] for site in range(site_count) for channel in channels]
+    radials, jets = solve_nmto_radials(
+        native, radial_equations, energy_mesh, channels, hard_radii, meshes, increments, wells,
+        reference=reference, parallel=parallel, timing=timing,
     )
-    return reference, radial_samples, jets, float(reference.constant), samples
+    return reference, radials, jets, constant, samples

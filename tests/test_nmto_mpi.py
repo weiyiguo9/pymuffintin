@@ -1,12 +1,11 @@
 from pathlib import Path
-import sys
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from pymuffintin.mto.parallel import NmtoParallel
-from pymuffintin.mto.scf import _current_radials, _solve_nmto_iteration
+from pymuffintin.mto.scf import _solve_nmto_iteration
 
 
 LIBMUFFINTIN = Path(__file__).resolve().parents[2] / "libmuffintin"
@@ -18,7 +17,6 @@ def _mpi():
 
 
 def _hydrogen_iteration_input():
-    sys.path.insert(0, str(LIBMUFFINTIN / "python"))
     native = pytest.importorskip("libmuffintin")
     checkpoint_path = FIXTURES / "hydrogen_checkpoint.toml"
     checkpoint = native.load_checkpoint(checkpoint_path)
@@ -34,23 +32,7 @@ def _hydrogen_iteration_input():
     # Use its real native radial solver and the native regional-density type.
     frozen = physics.export_frozen_potential()
 
-    def frozen_scalar_radials(site, equation, l, energies):
-        exported = physics.sample_frozen_scalar_radials("H-1", l, energies)
-        inverse_c = 1.0 / 137.0359895
-        spherical = frozen["mt_components"][0].real / np.sqrt(4.0 * np.pi)
-        inverse_mass = 1.0 / (2.0 + (np.asarray(energies)[:, None] - spherical) * inverse_c**2)
-        exported.update(
-            inverse_mass=inverse_mass,
-            inverse_speed_of_light=inverse_c,
-            boundary_inverse_mass=inverse_mass[:, -1],
-            boundary_energy_inverse_mass=-inverse_c**2 * inverse_mass[:, -1]**2,
-        )
-        return exported
-
-    potential = SimpleNamespace(
-        sample_scalar_radials=frozen_scalar_radials,
-        export_interstitial=lambda: frozen,
-    )
+    potential = SimpleNamespace(export_interstitial=lambda: frozen)
     zero_density = native.RegionalDensity(
         structure,
         field_layout,
@@ -85,7 +67,10 @@ def _hydrogen_iteration_input():
         reference_potential="spherical-mt",
     )
     scf_input = SimpleNamespace(
-        native=SimpleNamespace(RegionalDensity=regional_density),
+        native=SimpleNamespace(
+            RegionalDensity=regional_density,
+            solve_scalar_radial_block=native.solve_scalar_radial_block,
+        ),
         structure=structure,
         field_layout=field_layout,
         lattice=8.0 * np.eye(3),
@@ -168,22 +153,10 @@ def test_nmto_fixed_blocks_share_readonly_source() -> None:
         np.testing.assert_array_equal(output, 2.0 * expected)
 
 
-def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(monkeypatch) -> None:
+def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands() -> None:
     MPI = _mpi()
     comm = MPI.COMM_WORLD
     scf_input, potential, core, projected = _hydrogen_iteration_input()
-
-    # The frozen fixture is not a ScfPotentialBuild. Keep this test focused on
-    # the downstream NMTO solve; real potential/core blocks have a native case.
-    def frozen_radials(native, built_potential, equations, energies, l_max,
-                       radii, channels, *, parallel, **kwargs):
-        data = None
-        if parallel.rank == 0:
-            radial, jets = _current_radials(scf_input, potential, channels)
-            data = (radial, jets, 0.0)
-        return parallel.comm.bcast(data, root=0)
-
-    monkeypatch.setattr("pymuffintin.mto.scf.sample_nmto_radials", frozen_radials)
 
     serial = _solve_nmto_iteration(scf_input, potential, core)
     serial_projected = {key: value.copy() for key, value in projected.items()}

@@ -96,20 +96,6 @@ class ScalarRadialSamples:
             return self.mesh_radii
         return self.mesh_radii[: self.shell_start + 1]
 
-    @classmethod
-    def from_export(cls, exported: Mapping[str, object]) -> ScalarRadialSamples:
-        boundary = np.asarray(exported["boundary_radial"], dtype=np.float64)
-        large = np.asarray(exported["radial_samples"], dtype=np.float64)
-        small = np.asarray(exported["small_radial_samples"], dtype=np.float64)
-        return cls(
-            mesh_radii=np.asarray(exported["mesh_radii"], dtype=np.float64),
-            large=large,
-            small=small,
-            boundary_values=boundary[:, 0],
-            inverse_mass=np.asarray(exported["inverse_mass"], dtype=np.float64),
-            inverse_speed_of_light=float(exported["inverse_speed_of_light"]),
-        )
-
 
 @dataclass(frozen=True)
 class NmtoBasisEvaluator:

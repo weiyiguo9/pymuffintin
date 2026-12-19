@@ -1,6 +1,5 @@
 from itertools import product
 from pathlib import Path
-import sys
 
 import numpy as np
 import pytest
@@ -21,7 +20,6 @@ FIXTURES = LIBMUFFINTIN / "python" / "tests" / "fixtures"
 
 
 def _checkpoint_physics():
-    sys.path.insert(0, str(LIBMUFFINTIN / "python"))
     mt = pytest.importorskip("libmuffintin")
     checkpoint = mt.load_checkpoint(FIXTURES / "hydrogen_checkpoint.toml")
     return mt.CheckpointPhysics(checkpoint)

@@ -156,10 +156,10 @@ def sample_potential_fields(
             radial_coefficients.T @ harmonics.T, f"site {site}"
         )
         monopole = site_channels.index(RealHarmonic(0, 0))
+        # Match the native radial solver's Re(v00) / sqrt(4 pi) convention.
         spherical = _real_potential(
-            radial_coefficients[monopole] / np.sqrt(4.0 * pi),
-            f"site {site} monopole",
-        )
+            radial_coefficients[monopole], f"site {site} monopole"
+        ) / np.sqrt(4.0 * pi)
         radii_by_site.append(radii)
         radial_weights_by_site.append(radial_weights)
         full_by_site.append(full_potential)
@@ -359,17 +359,15 @@ def _shell_quadrature(
     return result
 
 
-def full_potential_corrections(
+def raw_full_potential_corrections(
     evaluator: PeriodicNmtoBasisEvaluator,
-    potential_export: Mapping[str, object] | None,
+    samples: PotentialSamples | None,
     interstitial_zero: float,
     *,
-    angular_order: int,
     parallel: NmtoParallel | None = None,
     reference: OmtShellReference | None = None,
-    samples: PotentialSamples | None = None,
-) -> tuple[ComplexArray, ...]:
-    """Return one physical nonorthogonal ``Delta H`` matrix per k point.
+) -> ComplexArray:
+    """Return the k-major nonorthogonal ``Delta H`` before Hermitian projection.
 
     Interstitial integration uses the same field-compatible half-shifted
     uniform grid as regional density synthesis, excluding all MT spheres.
@@ -393,9 +391,8 @@ def full_potential_corrections(
     penetrating other hard spheres.  The ``-v_R`` terms are integrated on a
     dedicated shell quadrature per site (composite Gauss--Legendre between
     the tail knots times the sphere angular rule) rather than on the coarse
-    interstitial grid.  The bra is the complete orbital and the result is
-    symmetrized.  ``samples`` may supply the already reconstructed potential
-    on rank zero instead of ``potential_export``.
+    interstitial grid. The bra is the complete orbital. The caller supplies
+    the sampled field on rank zero and projects the result before use.
     """
 
     basis_size = len(evaluator.site_fractional) * len(evaluator.channels)
@@ -403,17 +400,6 @@ def full_potential_corrections(
     preparation_stage = nullcontext() if parallel is None else parallel.local_stage()
     with preparation_stage:
         if parallel is None or parallel.rank == 0:
-            if samples is None:
-                if potential_export is None:
-                    raise ValueError("potential_export is required on rank zero")
-                samples = sample_potential_fields(
-                    evaluator.direct_lattice,
-                    evaluator.site_fractional,
-                    evaluator.muffin_tin_radii,
-                    evaluator.channels,
-                    potential_export,
-                    angular_order,
-                )
             prepared = _prepare_full_potential_quadrature(samples, interstitial_zero)
     if parallel is not None:
         arrays = {
@@ -581,4 +567,4 @@ def full_potential_corrections(
                 for task_index in range(len(tasks)):
                     source += partials[task_index]
         corrections = parallel.broadcast_array(source)
-    return tuple(0.5 * (matrix + matrix.conj().T) for matrix in corrections)
+    return corrections

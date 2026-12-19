@@ -45,7 +45,8 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
             assert not parallel._windows
             parallel.shared_array((1,), np.float64)
         return _NmtoIteration(
-            bands, occupations, output_density if root else None, 1.0
+            bands, occupations, output_density if root else None, 1.0,
+            represented_electrons=occupations.electron_count if root else None,
         )
 
     monkeypatch.setattr("pymuffintin.mto.scf._solve_nmto_iteration", solve_iteration)

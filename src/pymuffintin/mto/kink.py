@@ -28,9 +28,8 @@ class BoundaryJets:
     Every value array has shape ``(n_energy, n_channel)``.
     ``energy_radial_derivatives`` is the mixed derivative ``d/dE (d f/dr)``;
     ``inverse_masses`` and ``energy_inverse_masses`` specify the physical
-    radial flux and its energy derivative.  ``potential_radii`` names the
-    radius role deliberately: screening or augmentation radii are not valid
-    substitutes in the kink formula.
+    radial flux and its energy derivative. The stored ``potential_radii``
+    locate the jets, not the outer edges of overlapping wells.
     """
 
     potential_radii: FloatArray
@@ -40,6 +39,11 @@ class BoundaryJets:
     energy_radial_derivatives: NumericArray
     inverse_masses: FloatArray
     energy_inverse_masses: FloatArray
+
+    @property
+    def kink_radii(self) -> FloatArray:
+        """Radii at which the radial or back-continued jets enter the kink."""
+        return self.potential_radii
 
     def __post_init__(self) -> None:
         shape = self.values.shape
@@ -111,7 +115,7 @@ def build_kink_mesh(
     slopes = np.asarray(slope_matrices)
     slope_dots = np.asarray(slope_derivatives)
     radii = np.asarray(potential_radii, dtype=float)
-    if not np.array_equal(radii, boundary_jets.potential_radii):
+    if not np.array_equal(radii, boundary_jets.kink_radii):
         raise ValueError("kink radii must equal the boundary jets' proper potential radii")
     size = len(radii)
     expected = (len(mesh), size, size)

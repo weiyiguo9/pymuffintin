@@ -14,10 +14,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, Typ
 import numpy as np
 from ..contracts import FloatArray, IntArray
 from ..symmetry import IrreducibleKMesh, SymmetryDataset, detect, reduce_regular_kmesh
-from .density import (
-    ScalarRadialSamples,
-    assemble_nmto_regional_density,
-)
+from .density import assemble_nmto_regional_density
 from .electrons import (
     NmtoBands,
     NmtoOccupations,
@@ -29,12 +26,11 @@ from .nmto import LowdinResult, NmtoResult, build_nmto
 from .parallel import NmtoParallel, PhaseTiming, timed_phase
 from .periodic import PeriodicUswGeometry, PeriodicUswSample
 from .periodic_density import PeriodicNmtoBasisEvaluator
-from .full_potential import full_potential_corrections
+from .full_potential import raw_full_potential_corrections
 from .omt import nearest_neighbor_distance, overlap_fractions
 from .potential import (
     build_nmto_potential,
     sample_nmto_radials,
-    sample_omt_radials,
     solve_nmto_core,
 )
 from .shell import snap_to_exponential_mesh
@@ -475,7 +471,7 @@ def _validate_symmetry_layout(scf_input: NmtoScfInput) -> None:
     reduction = scf_input.k_mesh_reduction
     assert dataset is not None and reduction is not None
     operations = np.unique(reduction.active_operation_indices)
-    vectors = set() if scf_input.g_vectors is None else {tuple(v) for v in scf_input.g_vectors}
+    vectors = {tuple(vector) for vector in scf_input.g_vectors}
     for operation in operations:
         rotation = dataset.rotations[operation]
         translation = dataset.translations[operation]
@@ -618,6 +614,7 @@ class _NmtoIteration:
     occupations: NmtoOccupations
     output_density: object | None
     valence_normalization: float
+    represented_electrons: float | None
     reference_constant: float = np.nan
     reference_rms: float = np.nan
 
@@ -906,58 +903,25 @@ def _solve_nmto_iteration(
         for l in range(settings.l_max + 1)
         for m in range(-l, l + 1)
     )
-    reference = None
-    potential_samples = None
-    reference_rms = np.nan
-    if settings.reference_potential == "omt":
-        with nullcontext() if parallel is not None else timed_phase("radial", timing, None):
-            (
-                reference,
-                radial_samples,
-                jets,
-                interstitial_zero,
-                potential_samples,
-            ) = sample_omt_radials(
-                scf_input.native,
-                potential,
-                scf_input.radial_equations,
-                settings.energy_mesh,
-                settings.l_max,
-                channels,
-                direct,
-                scf_input.fractional_positions,
-                scf_input.muffin_tin_radii,
-                scf_input.potential_sphere_radii,
-                settings.matrix_angular_order,
-                parallel=parallel,
-                timing=timing,
-            )
-        reference_rms = reference.diagnostics.weighted_rms
-        exported_potential = None
-    elif parallel is None:
-        with timed_phase("radial", timing, None):
-            radial_samples, jets = _current_radials(scf_input, potential, channels)
-        exported_potential = potential.export_interstitial()
-        zero = np.flatnonzero(np.all(exported_potential["g_vectors"] == 0, axis=1))
-        if len(zero) != 1:
-            raise ValueError("current potential must contain exactly one interstitial G=0")
-        interstitial_zero = float(np.real(exported_potential["components"][0, zero[0]]))
-    else:
-        radial_samples, jets, interstitial_zero = sample_nmto_radials(
+    omt_radii = (
+        scf_input.potential_sphere_radii if settings.reference_potential == "omt" else None
+    )
+    with nullcontext() if parallel is not None else timed_phase("radial", timing, None):
+        reference, radial_samples, jets, interstitial_zero, potential_samples = sample_nmto_radials(
             scf_input.native,
             potential,
             scf_input.radial_equations,
             settings.energy_mesh,
-            settings.l_max,
-            scf_input.muffin_tin_radii,
             channels,
+            direct,
+            scf_input.fractional_positions,
+            scf_input.muffin_tin_radii,
+            settings.matrix_angular_order,
+            omt_radii=omt_radii,
             parallel=parallel,
-            timing=timing,
+            timing=timing if parallel is not None or omt_radii is not None else None,
         )
-        exported_potential = None
-        with parallel.local_stage():
-            if parallel.rank == 0:
-                exported_potential = potential.export_interstitial()
+    reference_rms = np.nan if reference is None else reference.diagnostics.weighted_rms
     interstitial_energies = np.asarray(settings.energy_mesh) - interstitial_zero
     with timed_phase("nmto.periodic_samples", timing, parallel):
         periodic_samples = _periodic_samples(
@@ -1015,15 +979,10 @@ def _solve_nmto_iteration(
         potential_sphere_radii=scf_input.potential_sphere_radii,
     )
     with timed_phase("nmto.full_potential", timing, parallel):
-        corrections = full_potential_corrections(
-            evaluator,
-            exported_potential,
-            interstitial_zero,
-            angular_order=settings.matrix_angular_order,
-            parallel=parallel,
-            reference=reference,
-            samples=potential_samples,
+        raw = raw_full_potential_corrections(
+            evaluator, potential_samples, interstitial_zero, parallel=parallel, reference=reference
         )
+        corrections = 0.5 * (raw + raw.conj().swapaxes(1, 2))
 
     results = tuple(
         replace(
@@ -1056,6 +1015,7 @@ def _solve_nmto_iteration(
             parallel=parallel,
         )
 
+    represented_electrons = None
     with timed_phase("nmto.density.normalization", timing, parallel):
         if parallel is None:
             represented_electrons = float(valence.electron_count())
@@ -1079,6 +1039,7 @@ def _solve_nmto_iteration(
         occupations,
         output_density,
         valence_normalization,
+        represented_electrons=represented_electrons,
         reference_constant=float(interstitial_zero),
         reference_rms=float(reference_rms),
     )
@@ -1218,7 +1179,7 @@ def _periodic_nmto_results(
                 np.asarray([sample.slope for sample in samples]),
                 np.asarray([sample.slope_derivative for sample in samples]),
                 jets,
-                jets.potential_radii,
+                jets.kink_radii,
             )
         )
 
@@ -1227,7 +1188,7 @@ def _periodic_nmto_results(
 
     k_count = len(periodic_samples)
     energy_count = len(energy_mesh)
-    basis_size = len(jets.potential_radii)
+    basis_size = len(jets.kink_radii)
     result_shape = (k_count, energy_count, basis_size, basis_size)
     matrix_shape = (k_count, basis_size, basis_size)
     green = parallel.shared_array(result_shape, np.complex128)
@@ -1322,55 +1283,6 @@ def _bands_and_occupations(
             minus_temperature_entropy=state[7],
         )
     return bands, occupations
-
-
-def _current_radials(
-    scf_input: NmtoScfInput,
-    potential: object,
-    channels: tuple[RealHarmonic, ...],
-) -> tuple[dict[tuple[int, int], ScalarRadialSamples], BoundaryJets]:
-    energies = list(scf_input.settings.energy_mesh)
-    radial_samples = {}
-    values = []
-    radial_derivatives = []
-    energy_derivatives = []
-    energy_radial_derivatives = []
-    potential_radii = []
-    inverse_masses = []
-    energy_inverse_masses = []
-    for site, equation in enumerate(scf_input.radial_equations):
-        by_l = {
-            l: potential.sample_scalar_radials(site, equation, l, energies)
-            for l in range(scf_input.settings.l_max + 1)
-        }
-        radial_samples.update(
-            ((site, l), ScalarRadialSamples.from_export(exported))
-            for l, exported in by_l.items()
-        )
-        for channel in channels:
-            boundary = np.asarray(by_l[channel.l]["boundary_radial"])
-            boundary_energy = np.asarray(
-                by_l[channel.l]["energy_derivative_boundary_radial"]
-            )
-            values.append(boundary[:, 0])
-            radial_derivatives.append(boundary[:, 1])
-            energy_derivatives.append(boundary_energy[:, 0])
-            energy_radial_derivatives.append(boundary_energy[:, 1])
-            potential_radii.append(scf_input.muffin_tin_radii[site])
-            inverse_masses.append(by_l[channel.l]["boundary_inverse_mass"])
-            energy_inverse_masses.append(
-                by_l[channel.l]["boundary_energy_inverse_mass"]
-            )
-    jets = BoundaryJets(
-        inverse_masses=np.asarray(inverse_masses).T,
-        energy_inverse_masses=np.asarray(energy_inverse_masses).T,
-        potential_radii=np.asarray(potential_radii),
-        values=np.stack(values, axis=1),
-        radial_derivatives=np.stack(radial_derivatives, axis=1),
-        energy_derivatives=np.stack(energy_derivatives, axis=1),
-        energy_radial_derivatives=np.stack(energy_radial_derivatives, axis=1),
-    )
-    return radial_samples, jets
 
 
 def _regular_k_mesh(

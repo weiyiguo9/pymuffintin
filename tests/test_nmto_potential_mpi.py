@@ -12,7 +12,6 @@ from pymuffintin.mto.potential import (
     sample_nmto_radials,
     solve_nmto_core,
 )
-from pymuffintin.mto.scf import _current_radials
 from pymuffintin.mto.usw import RealHarmonic
 
 
@@ -41,17 +40,18 @@ def test_native_carbon_blocks_match_serial() -> None:
     density = reference = reference_core = None
     station = mt.CoreStation([mt.CoreSite(0, "C-1", [mt.CoreState(1, -1, occupation=2.0)])])
     channels = tuple(RealHarmonic(l, m) for l in range(2) for m in range(-l, l + 1))
-    settings = SimpleNamespace(energy_mesh=(-0.3, 0.1), l_max=1)
-    inp = SimpleNamespace(settings=settings, radial_equations=("scalar-koelling-harmon",),
-                          muffin_tin_radii=np.array([1.5]))
+    energies = (-0.3, 0.1)
+    equations = ("scalar-koelling-harmon",)
+    lattice = 4.0 * np.eye(3)
+    positions = np.array([[0.5, 0.5, 0.5]])
     with NmtoParallel(comm) as parallel:
         with parallel.local_stage():
             if root:
                 structure = mt.Structure(
-                    lattice=(4.0 * np.eye(3)).tolist(), site_ids=["C-1"],
-                    atomic_numbers=[6], fractional_positions=[[0.5, 0.5, 0.5]],
+                    lattice=lattice.tolist(), site_ids=["C-1"],
+                    atomic_numbers=[6], fractional_positions=positions.tolist(),
                     radial_meshes=[(1e-4, math.log(1.5 / 1e-4) / 60, 61)],
-                    radial_equations=list(inp.radial_equations),
+                    radial_equations=list(equations),
                     linearization_energies=[[(0, -0.3)]],
                 )
                 layout = mt.RegionalFieldLayout.from_g_cutoff(
@@ -70,15 +70,18 @@ def test_native_carbon_blocks_match_serial() -> None:
                     density, "pbe", angular_order=17
                 )
                 reference_core = station.solve(reference)
-                reference_radials, reference_jets = _current_radials(inp, reference, channels)
+                reference_radials = [
+                    reference.sample_scalar_radials(0, equations[0], l, list(energies))
+                    for l in range(2)
+                ]
 
         potential = build_nmto_potential(
             mt, density, "pbe", angular_order=17, parallel=parallel, timing=timing
         )
         core = solve_nmto_core(mt, station, potential, parallel=parallel, timing=timing)
-        radials, jets, zero = sample_nmto_radials(
-            mt, potential, inp.radial_equations, settings.energy_mesh, settings.l_max,
-            inp.muffin_tin_radii, channels, parallel=parallel, timing=timing,
+        _, radials, jets, zero, _ = sample_nmto_radials(
+            mt, potential, equations, energies, channels, lattice, positions,
+            np.array([1.5]), 4, parallel=parallel, timing=timing,
         )
         with parallel.local_stage():
             if not root:
@@ -100,17 +103,30 @@ def test_native_carbon_blocks_match_serial() -> None:
                 np.testing.assert_allclose(core.core_eigenvalue_sum,
                                            reference_core.core_eigenvalue_sum,
                                            rtol=1e-10, atol=1e-12)
-                for key in reference_radials:
-                    for name in ("large", "small", "boundary_values", "inverse_mass",
-                                 "inverse_speed_of_light"):
-                        np.testing.assert_allclose(getattr(radials[key], name),
-                                                   getattr(reference_radials[key], name),
-                                                   rtol=1e-10, atol=1e-12)
-                for name in ("values", "radial_derivatives", "energy_derivatives",
-                             "energy_radial_derivatives", "inverse_masses",
-                             "energy_inverse_masses"):
-                    np.testing.assert_allclose(getattr(jets, name), getattr(reference_jets, name),
-                                               rtol=1e-10, atol=1e-12)
+                for l, expected in enumerate(reference_radials):
+                    radial = radials[0, l]
+                    for actual, source in (
+                        (radial.large, expected["radial_samples"]),
+                        (radial.small, expected["small_radial_samples"]),
+                        (radial.boundary_values, expected["boundary_radial"][:, 0]),
+                        (radial.inverse_mass, expected["inverse_mass"]),
+                        (radial.inverse_speed_of_light, expected["inverse_speed_of_light"]),
+                    ):
+                        np.testing.assert_allclose(actual, source, rtol=1e-10, atol=1e-12)
+                np.testing.assert_array_equal(jets.kink_radii, np.full(len(channels), 1.5))
+                for col, channel in enumerate(channels):
+                    expected = reference_radials[channel.l]
+                    boundary = expected["boundary_radial"]
+                    derivative = expected["energy_derivative_boundary_radial"]
+                    for actual, source in (
+                        (jets.values, boundary[:, 0]),
+                        (jets.radial_derivatives, boundary[:, 1]),
+                        (jets.energy_derivatives, derivative[:, 0]),
+                        (jets.energy_radial_derivatives, derivative[:, 1]),
+                        (jets.inverse_masses, expected["boundary_inverse_mass"]),
+                        (jets.energy_inverse_masses, expected["boundary_energy_inverse_mass"]),
+                    ):
+                        np.testing.assert_allclose(actual[:, col], source, rtol=1e-10, atol=1e-12)
                 exported = reference.export_interstitial()
                 origin = np.flatnonzero(np.all(exported["g_vectors"] == 0, axis=1))[0]
                 np.testing.assert_allclose(zero, exported["components"][0, origin].real,
