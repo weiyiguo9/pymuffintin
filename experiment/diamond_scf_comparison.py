@@ -169,7 +169,7 @@ def _nmto_path(
                     folded,
                     folded_derivative,
                     jets,
-                    jets.potential_radii,
+                    jets.kink_radii,
                 )
             )
         )

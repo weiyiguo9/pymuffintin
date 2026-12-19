@@ -1,6 +1,6 @@
 """Kink matrices, exact energy derivatives, and active-channel downfolding.
 
-The screened slopes are dimensionless.  Potential radii are in Bohr and all
+The screened slopes are dimensionless.  Radii are in Bohr and all
 energies and energy derivatives use Hartree.  Boundary radial functions and
 their derivatives must be supplied by the radial solver; this module never
 reconstructs an energy derivative by finite differences.
@@ -28,22 +28,17 @@ class BoundaryJets:
     Every value array has shape ``(n_energy, n_channel)``.
     ``energy_radial_derivatives`` is the mixed derivative ``d/dE (d f/dr)``;
     ``inverse_masses`` and ``energy_inverse_masses`` specify the physical
-    radial flux and its energy derivative. The stored ``potential_radii``
-    locate the jets, not the outer edges of overlapping wells.
+    radial flux and its energy derivative. ``kink_radii`` locate the jets
+    at the hard spheres, after free back-continuation for OMT.
     """
 
-    potential_radii: FloatArray
+    kink_radii: FloatArray
     values: NumericArray
     radial_derivatives: NumericArray
     energy_derivatives: NumericArray
     energy_radial_derivatives: NumericArray
     inverse_masses: FloatArray
     energy_inverse_masses: FloatArray
-
-    @property
-    def kink_radii(self) -> FloatArray:
-        """Radii at which the radial or back-continued jets enter the kink."""
-        return self.potential_radii
 
     def __post_init__(self) -> None:
         shape = self.values.shape
@@ -60,8 +55,8 @@ class BoundaryJets:
             )
         ):
             raise ValueError("all boundary-jet arrays must have the same shape")
-        if self.potential_radii.shape != (shape[1],):
-            raise ValueError("potential radii must contain one value per channel")
+        if self.kink_radii.shape != (shape[1],):
+            raise ValueError("kink radii must contain one value per channel")
 
 
 @dataclass(frozen=True)
@@ -116,7 +111,7 @@ def build_kink_mesh(
     slope_dots = np.asarray(slope_derivatives)
     radii = np.asarray(potential_radii, dtype=float)
     if not np.array_equal(radii, boundary_jets.kink_radii):
-        raise ValueError("kink radii must equal the boundary jets' proper potential radii")
+        raise ValueError("kink radii must match the boundary jets")
     size = len(radii)
     expected = (len(mesh), size, size)
     if slopes.shape != expected or slope_dots.shape != expected:

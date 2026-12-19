@@ -459,7 +459,7 @@ def solve_nmto_radials(
     else:
         rows = np.stack([by_site_l[key] for key in columns], axis=1)
         jets = BoundaryJets(
-            potential_radii=np.repeat(hard_radii, len(channels)),
+            kink_radii=np.repeat(hard_radii, len(channels)),
             values=rows[:, :, 0],
             radial_derivatives=rows[:, :, 1],
             energy_derivatives=rows[:, :, 2],

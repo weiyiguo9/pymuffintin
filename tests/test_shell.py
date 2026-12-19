@@ -124,7 +124,7 @@ def test_continuation_jets_use_the_free_flux_convention() -> None:
     left = free_continuation(0, [-0.2, 0.1], 1.0, 1.0, np.array([1.0]), jets)
     right = free_continuation(1, [-0.2, 0.1], 1.2, 1.2, np.array([1.2]), jets)
     assembled = continuation_jets([left, right, right])
-    np.testing.assert_array_equal(assembled.potential_radii, [1.0, 1.2, 1.2])
+    np.testing.assert_array_equal(assembled.kink_radii, [1.0, 1.2, 1.2])
     assert assembled.values.shape == (2, 3)
     np.testing.assert_array_equal(assembled.inverse_masses, 0.5)
     np.testing.assert_array_equal(assembled.energy_inverse_masses, 0.0)

@@ -113,7 +113,7 @@ def test_n1_constant_potential_has_positive_overlap_and_free_eigenvalue() -> Non
         [_regular_bessel_with_energy_derivative(0, float(energy), geometry.radii) for energy in energies]
     )
     jets = BoundaryJets(
-        potential_radii=geometry.radii,
+        kink_radii=geometry.radii,
         values=radial[:, 0],
         radial_derivatives=radial[:, 1],
         energy_derivatives=radial[:, 2],

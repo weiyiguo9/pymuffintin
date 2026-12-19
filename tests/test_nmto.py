@@ -28,7 +28,7 @@ def test_kink_matrix_uses_exact_radial_energy_jets() -> None:
     inverse_masses = 1.0 / (2.0 + energies[:, None] * np.array([0.02, 0.03]))
     energy_inverse_masses = -np.array([0.02, 0.03]) * inverse_masses**2
     jets = BoundaryJets(
-        potential_radii=radii,
+        kink_radii=radii,
         values=values,
         radial_derivatives=radial,
         energy_derivatives=np.broadcast_to(np.array([0.2, -0.1]), values.shape),

@@ -86,7 +86,7 @@ def _boundary_jets(
     radial_derivatives = []
     energy_derivatives = []
     energy_radial_derivatives = []
-    potential_radii = []
+    kink_radii = []
     for site_id, radius in zip(site_ids, radii, strict=True):
         radial_by_l = {
             l: physics.sample_frozen_scalar_radials(
@@ -103,9 +103,9 @@ def _boundary_jets(
             radial_derivatives.append(boundary[:, 1])
             energy_derivatives.append(boundary_energy[:, 0])
             energy_radial_derivatives.append(boundary_energy[:, 1])
-            potential_radii.append(radius)
+            kink_radii.append(radius)
     return BoundaryJets(
-        potential_radii=np.asarray(potential_radii),
+        kink_radii=np.asarray(kink_radii),
         values=np.stack(values, axis=1),
         radial_derivatives=np.stack(radial_derivatives, axis=1),
         energy_derivatives=np.stack(energy_derivatives, axis=1),
@@ -202,7 +202,7 @@ def main() -> None:
                     folded_slopes,
                     folded_derivatives,
                     jets,
-                    jets.potential_radii,
+                    jets.kink_radii,
                 )
             )
         )

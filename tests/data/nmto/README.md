@@ -25,7 +25,7 @@ The last `E_tot` is the SCF reference in Ha per primitive cell.
 | `k_fractional`, `k_weights` | Irreducible points and weights in solver order |
 | `V_0`, `E_tot`, `density_rms` | Reference constant (Ha), total energy and native density residual by iteration |
 | `N_rep`, `N_occ`, `N_total` | Valence count **before** scaling, occupied valence count and normalized output including core (electrons/cell), by iteration |
-| `jets.*` | All `BoundaryJets` fields by iteration, in site and real-harmonic order |
+| `jets.*` | All `BoundaryJets` fields by iteration, in site and real-harmonic order. The runner maps `kink_radii` to the frozen key `jets.potential_radii`. |
 | `H_ref`, `S_ref`, `delta_H` | Nonorthogonal matrices by iteration and k point, before adding the Hermitian correction to the reference Hamiltonian |
 | `antihermitian` | Frobenius norm of the correction minus its adjoint **before** projection, by iteration and k point |
 | `eigenvalues` | Corrected band energies (Ha) by iteration and k point |

@@ -31,7 +31,8 @@ def replay(problem, comm, *, check_radials):
         reference, radials, jets, constant, _ = result
         history["V_0"].append(constant)
         for field in fields(jets):
-            history["jets." + field.name].append(getattr(jets, field.name).copy())
+            key = "potential_radii" if field.name == "kink_radii" else field.name
+            history["jets." + key].append(getattr(jets, field.name).copy())
         if check_radials and not first:
             for (site, l), radial in radials.items():
                 for field in fields(radial):

@@ -102,9 +102,8 @@ def _boundary_jets(
         ],
         axis=1,
     )
-    potential_radii = np.full(len(channels), muffin_tin_radius)
     return BoundaryJets(
-        potential_radii=potential_radii,
+        kink_radii=np.full(len(channels), muffin_tin_radius),
         values=boundary[:, :, 0],
         radial_derivatives=boundary[:, :, 1],
         energy_derivatives=boundary_energy[:, :, 0],
@@ -216,7 +215,7 @@ def main() -> None:
             slopes,
             slope_derivatives,
             boundary_jets,
-            boundary_jets.potential_radii,
+            boundary_jets.kink_radii,
         )
         nmto_results.append(build_nmto(kink_mesh))
 

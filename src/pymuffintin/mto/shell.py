@@ -217,7 +217,7 @@ def continuation_jets(continuations: Sequence[FreeContinuation]) -> BoundaryJets
         raise ValueError("at least one continuation is required")
     shape = (len(continuations[0].boundary_values), len(continuations))
     return BoundaryJets(
-        potential_radii=np.asarray([item.hard_radius for item in continuations]),
+        kink_radii=np.asarray([item.hard_radius for item in continuations]),
         values=np.stack([item.boundary_values for item in continuations], axis=1),
         radial_derivatives=np.stack([item.boundary_radial for item in continuations], axis=1),
         energy_derivatives=np.stack([item.boundary_energy for item in continuations], axis=1),
