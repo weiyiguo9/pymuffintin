@@ -31,6 +31,27 @@ The last `E_tot` is the SCF reference in Ha per primitive cell.
 | `eigenvalues` | Corrected band energies (Ha) by iteration and k point |
 | `radial.<site>.<l>.*`, `omt.*` | First-step radial constructor inputs and, for OMT, shell reference and fit diagnostics, without an iteration axis |
 
+## Class-R replay
+
+With the pinned native build above and one thread per rank, run from
+the checkout root. This standalone comparison is not collected by pytest.
+For the radial refactor, append `--check-radials` to the script invocation
+to include the first-step radial samples and OMT fit.
+
+```sh
+for ranks in 1 2; do
+    mpiexec -n "$ranks" python -m mpi4py tests/check_nmto_r1.py || exit 1
+done
+```
+
+The check uses ordinary solver return values and copies shared arrays
+before each iteration ends. It requires four iterations, checks each
+energy and unscaled charge against the corresponding trajectory, and
+scores matrices and bands separately at each k point. The archived
+`delta_H` is the Hermitian correction used in the Hamiltonian. Only the
+anti-Hermitian norm, not the entire unprojected matrix, was archived
+before projection. That norm and the density residuals are reported only.
+
 ## Continuity
 
 `continuity.npz` holds observations, not zero-jump targets. The three-node
