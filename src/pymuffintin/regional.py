@@ -8,13 +8,15 @@ no new density representation is introduced here.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import pi
 from typing import Mapping
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.interpolate import BSpline
 
+from .mto._radial_spline import clamped_radial_spline
 from .mto.periodic_density import nearest_sites
 from .mto.usw import RealHarmonic, complex_spherical_harmonics, real_spherical_harmonics
 
@@ -43,6 +45,7 @@ class RegionalScalarSampler:
     mt_channel_labels: NDArray[np.int64]
     mt_sample_offsets: NDArray[np.int64]
     mt_coefficients: ComplexArray
+    _radial_splines: tuple[BSpline, ...] = field(init=False, repr=False, compare=False)
 
     @classmethod
     def from_export(
@@ -96,6 +99,15 @@ class RegionalScalarSampler:
         if self.mt_sample_offsets[-1] != len(self.mt_coefficients):
             raise ValueError("mt sample offsets do not cover mt_coefficients")
 
+        rows = np.split(self.mt_coefficients, self.mt_sample_offsets[1:-1])
+        splines = []
+        for site in range(site_count):
+            start, stop = self.mt_mesh_offsets[site : site + 2]
+            channels = np.flatnonzero(self.mt_channel_labels[:, 0] == site)
+            values = np.stack([rows[index] for index in channels])
+            splines.append(clamped_radial_spline(self.mt_mesh_radii[start:stop], values))
+        object.__setattr__(self, "_radial_splines", tuple(splines))
+
     def __call__(self, points: FloatArray) -> ComplexArray:
         sample_points = np.asarray(points, dtype=np.float64)
         if sample_points.ndim != 2 or sample_points.shape[1] != 3:
@@ -138,12 +150,5 @@ class RegionalScalarSampler:
         mesh_start = int(self.mt_mesh_offsets[site])
         mesh_stop = int(self.mt_mesh_offsets[site + 1])
         mesh = self.mt_mesh_radii[mesh_start:mesh_stop]
-        radial_values = np.empty_like(harmonics)
-        for column, channel_index in enumerate(channel_indices):
-            start = int(self.mt_sample_offsets[channel_index])
-            stop = int(self.mt_sample_offsets[channel_index + 1])
-            samples = self.mt_coefficients[start:stop]
-            radial_values[:, column] = np.interp(radius, mesh, samples.real) + 1j * np.interp(
-                radius, mesh, samples.imag
-            )
+        radial_values = self._radial_splines[site](np.clip(radius, mesh[0], mesh[-1])).T
         return np.sum(radial_values * harmonics, axis=1)

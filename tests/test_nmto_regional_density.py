@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
+from pymuffintin import RegionalScalarSampler
 from pymuffintin.mto.density import (
     assemble_nmto_regional_density,
     build_density_symmetry_tables,
@@ -11,6 +12,28 @@ from pymuffintin.mto.usw import (
     evaluate_bloch_usw,
     evaluate_usw,
 )
+
+
+def test_regional_sampler_clamps_and_interpolates_complex_radial_channels() -> None:
+    mesh = np.geomspace(0.125, 1.0, 9)
+
+    def polynomial(r):
+        return 0.2 + r**4 + 0.5j * r**3
+
+    sampler = RegionalScalarSampler(
+        direct_lattice=4.0 * np.eye(3), site_fractional=np.zeros((1, 3)),
+        muffin_tin_radii=np.array([1.0]), angular_basis="complex-condon-shortley",
+        g_vectors=np.zeros((1, 3), dtype=np.int32), fourier_coefficients=np.array([2.0j]),
+        mt_mesh_offsets=np.array([0, len(mesh)]), mt_mesh_radii=mesh,
+        mt_channel_labels=np.array([[0, 0, 0]]), mt_sample_offsets=np.array([0, len(mesh)]),
+        mt_coefficients=np.sqrt(4.0 * np.pi) * polynomial(mesh),
+    )
+    radii = np.array([0.0, 0.05, 0.21, 0.75, 1.0, 1.1])
+    expected = polynomial(np.maximum(radii, mesh[0]))
+    expected[-1] = 2.0j
+    np.testing.assert_allclose(
+        sampler(radii[:, None] * [1.0, 0.0, 0.0]), expected, rtol=0.0, atol=1e-13
+    )
 
 
 def test_single_cell_bloch_usw_matches_cluster_evaluation_at_gamma() -> None:
