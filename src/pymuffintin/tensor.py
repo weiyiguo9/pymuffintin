@@ -21,6 +21,7 @@ depends on its exact pivot order.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -106,7 +107,9 @@ register_backend(_NumpyBackend())
 
 
 _ExpressionKey = tuple[str, tuple[tuple[int, ...], ...]]
-_EXPRESSION_CACHE: dict[_ExpressionKey, "oe.contract.ContractExpression"] = {}
+# Adaptive leaf and edge batches see many distinct shapes over an SCF run.
+_EXPRESSION_CACHE_SIZE = 128
+_EXPRESSION_CACHE: OrderedDict[_ExpressionKey, "oe.contract.ContractExpression"] = OrderedDict()
 
 
 def contract(expr: str, *operands: NDArray) -> NDArray:
@@ -123,6 +126,10 @@ def contract(expr: str, *operands: NDArray) -> NDArray:
     if compiled is None:
         compiled = oe.contract_expression(expr, *shapes)
         _EXPRESSION_CACHE[key] = compiled
+        if len(_EXPRESSION_CACHE) > _EXPRESSION_CACHE_SIZE:
+            _EXPRESSION_CACHE.popitem(last=False)
+    else:
+        _EXPRESSION_CACHE.move_to_end(key)
     return compiled(*operands, backend="auto")
 
 
