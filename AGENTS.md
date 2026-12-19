@@ -42,3 +42,105 @@ Rules:
   e.g. `feat(solver): ...`
 - One logical change per commit; do not mix refactor with behavior changes.
 - Do not add "Co-Authored-By" or tool attribution lines.
+
+## Repository documentation mathematics
+
+- The rules in this section apply only when writing Markdown documentation in
+  this repository, including `README.md`, `experiment/README.md`, and files
+  under `doc/`. They do not apply to an agent's user-facing conversation
+  output.
+- In conversation, write mathematics using Codex-native delimiters: `\(...\)`
+  for inline mathematics and `\[...\]` for display mathematics.
+
+- Write inline mathematics as `$...$`.
+- Write display mathematics with a GitHub-compatible `math` fence:
+
+  ````text
+  ```math
+  ...
+  ```
+  ````
+
+- Do not use `\(...\)`, `\[...\]`, or `$$...$$` delimiters in Markdown.
+- Do not use GitHub-disallowed MathJax macros such as `\operatorname`. Use
+  supported upright text instead, for example `\mathrm{Re}`, `\mathrm{Im}`,
+  and `\mathrm{sgn}`; add explicit `\,` spacing or parentheses where the
+  operator needs separation from its operand.
+- When Markdown-sensitive characters make ordinary `$...$` ambiguous, use
+  GitHub's math-aware backtick delimiter, written as `` $`...`$ `` in source.
+  This is a math delimiter, not ordinary inline code.
+- Do not wrap mathematical variables or expressions in ordinary backticks.
+  Reserve ordinary backticks and code fences for identifiers, paths, commands,
+  source literals, and actual code.
+- Keep a blank line before and after each display-math fence so both local
+  MathJax-aware Markdown previews and GitHub parse it as a separate block.
+- Do not attach prose hyphens directly to inline-math delimiters. Write
+  `finite $q$` rather than `finite-$q$`, and rephrase suffix forms such as
+  `$q$-dependent` as `dependent on $q$`.
+- Do not use TeX-style `--` punctuation in prose; GitHub renders both hyphens
+  literally. Use a Unicode en dash (`–`) for paired names, relationships, and
+  numeric ranges. Preserve literal `--` only in code, command-line options,
+  and Markdown table separators.
+
+## Diagrams and tables
+
+- Prefer a GitHub-rendered ` ```mermaid ` fence over prose for a branching
+  control-flow pipeline or a module dependency/data-flow DAG. Use
+  `flowchart TD` for sequential procedures and `graph LR` for dependency
+  DAGs.
+- Prefer a plain fenced code block with Unicode box-drawing characters
+  (`│ ├ └ ─ →`) over mermaid for a compact linear flow or a layout/ordering
+  diagram: a small pipeline with no branching, memory or column ordering,
+  or a tree-shaped file/module listing. Mermaid is heavyweight there and
+  box-drawing keeps alignment exact.
+- GitHub does not render `$...$` math inside mermaid node labels or inside a
+  box-drawing fence. Label both with code identifiers (`ScalarProductInput`,
+  `PairBlock`), not formulas; formulas stay in the formula layer as prose or
+  math fences.
+- Quote a mermaid node label that contains parentheses, commas, or other
+  mermaid-significant characters, for example `A["fit zeta (weighted L2)"]`.
+- Prefer a GitHub table over prose for an enumerable contract: inputs and
+  outputs, engine or format comparisons, gate values, schema fields.
+- A diagram or table must condense the prose it replaces, not sit alongside
+  it unchanged. Skip a diagram where the prose it would replace is already
+  tight; do not add decorative diagrams.
+
+## Numbered documentation
+
+- Keep the canonical derivations in `doc/` and name them
+  `NN_lowercase_snake_case.md`, using a zero-padded two-digit sequence.
+- This repository's `doc/` has its own sequence, starting at `01` and
+  independent of libmuffintin's `doc/`. Cite a libmuffintin document as
+  "libmuffintin doc NN" with a link instead of copying its derivation.
+- Add a new document only for a distinct topic, using the next unused number.
+  Extend or revise the existing numbered document when the topic already has
+  one.
+- Preserve the existing numbering and keep cross-document notation and
+  conventions consistent; update earlier numbered documents when needed.
+- Do not add unnumbered one-off files to `doc/`.
+- Separate three layers instead of interleaving them: formulas (mathematical
+  contracts, conventions, derivations — math fences), algorithms
+  (method-neutral procedures — where mermaid flowcharts belong), and
+  implementation (concrete module/class/function bindings, gate values,
+  fixture pointers — where tables and code identifiers belong).
+  libmuffintin's
+  [doc 18](https://github.com/weiyiguo9/libmuffintin/blob/main/doc/18_lapw_mpb_thc_integration.md)
+  is the reference layout.
+
+## Plans, tracker, and ledger
+
+- pymuffintin has no harness of its own. Plans, the workstream tracker, the
+  append-only ledger, the acceptance gate registry, and decisions for both
+  repositories live on libmuffintin's orphan `harness` branch (worktree
+  `../libmuffintin-harness`; see its `README.md`). Do not create a
+  pymuffintin harness branch or keep such records in this repository.
+- When a task starts, closes, or changes the state of a workstream, append
+  an event to that ledger. When a gate is run, append an evidence entry
+  naming the repository and revision: pymuffintin `main` for Python-only
+  runs, both pymuffintin and libmuffintin revisions for runs through the
+  native extension, plus the exact command and the log path. Logs with no
+  home in this repository go under the harness `evidence/` directory.
+- Numerical acceptance follows Stop That Digit
+  (`~/.codex/skills/stop-that-digit/SKILL.md`): fix quantity, reference,
+  and bound before the first run; a pass is closed; do not sweep, tighten,
+  or add checks after a pass.
