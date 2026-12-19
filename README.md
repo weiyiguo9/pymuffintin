@@ -295,7 +295,8 @@ does not initialize a second native MPI scheduler or write checkpoints.
 Periodic USW construction and k-point NMTO solves are rank-distributed.
 Full-potential integration and density sampling use independent work blocks.
 Numerical buffers use MPI-3 shared windows (one copy per shared-memory domain), with
-inter-node transfers performed by node leaders. Shared windows live for one
+inter-node transfers performed by node leaders. Node and leader communicators
+are created once per SCF run. Iteration windows are freed before the next
 iteration; returned results do not borrow their storage.
 
 Occupations use the complete weighted spectrum and a common chemical

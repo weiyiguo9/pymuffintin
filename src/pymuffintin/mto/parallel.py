@@ -1,20 +1,45 @@
-"""MPI task ownership and node-local arrays for one NMTO iteration.
+"""MPI task ownership and node-local arrays for one NMTO run.
 
 The caller owns MPI initialization and the supplied communicator.  Native
 calculations remain rank-local; only node leaders transfer shared buffers
-between nodes.  Arrays allocated here must not outlive this context.
+between nodes. Iteration arrays must not outlive their shared windows.
 """
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from typing import TYPE_CHECKING, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from time import perf_counter
+from typing import TYPE_CHECKING, Callable, Iterator, Sequence
 
 import numpy as np
 from numpy.typing import DTypeLike, NDArray
 
 if TYPE_CHECKING:
     from mpi4py import MPI
+
+
+PhaseTiming = Callable[[str, float], None]
+
+
+def record_duration(
+    timing: PhaseTiming | None,
+    phase: str,
+    seconds: float | None,
+    parallel: NmtoParallel | None,
+) -> None:
+    # Workers may have no callback, but must still receive a failure on root.
+    with nullcontext() if parallel is None else parallel.local_stage():
+        if (parallel is None or parallel.rank == 0) and timing is not None and seconds is not None:
+            timing(phase, seconds)
+
+
+@contextmanager
+def timed_phase(
+    phase: str, timing: PhaseTiming | None, parallel: NmtoParallel | None
+) -> Iterator[None]:
+    started = perf_counter()
+    yield
+    record_duration(timing, phase, perf_counter() - started, parallel)
 
 
 class NmtoParallel:
@@ -40,13 +65,17 @@ class NmtoParallel:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         from mpi4py import MPI
 
-        for _, window in reversed(tuple(self._windows.values())):
-            window.Unlock_all()
-            window.Free()
-        self._windows.clear()
+        self.release_windows()
         if self.leaders != MPI.COMM_NULL:
             self.leaders.Free()
         self.node.Free()
+
+    def release_windows(self) -> None:
+        """Free shared buffers collectively, retaining the run's communicators."""
+        for _, window in reversed(self._windows.values()):
+            window.Unlock_all()
+            window.Free()
+        self._windows.clear()
 
     def indices(self, count: int) -> range:
         return range(self.rank, count, self.size)

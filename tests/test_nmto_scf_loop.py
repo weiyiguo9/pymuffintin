@@ -35,12 +35,20 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
         minus_temperature_entropy=-0.01,
     )
 
-    monkeypatch.setattr(
-        "pymuffintin.mto.scf._solve_nmto_iteration",
-        lambda scf_input, built_potential, built_core, **kwargs: _NmtoIteration(
+    contexts = []
+
+    def solve_iteration(scf_input, built_potential, built_core, *, parallel, timing):
+        contexts.append(parallel)
+        if parallel is not None:
+            # This stub allocates only transient windows. Reusing communicators
+            # must not keep the previous iteration's buffers alive.
+            assert not parallel._windows
+            parallel.shared_array((1,), np.float64)
+        return _NmtoIteration(
             bands, occupations, output_density if root else None, 1.0
-        ),
-    )
+        )
+
+    monkeypatch.setattr("pymuffintin.mto.scf._solve_nmto_iteration", solve_iteration)
 
     class Mixer:
         @staticmethod
@@ -136,6 +144,10 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
         if root else None,
     )
 
+    assert len(contexts) == 2
+    assert contexts[0] is contexts[1]
+    if use_mpi:
+        assert not contexts[0]._windows
     if not root:
         assert result is None
         assert calls == []
@@ -144,7 +156,9 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
 
     assert native_calls == {"potential": 2, "core": 2, "mixer": 1, "mix": 1}
     assert potential_angular_orders == [17, 17]
-    assert {phase for _, phase, _ in timings} >= {"nmto", "energy", "mix"}
+    assert [(iteration, phase) for iteration, phase, _ in timings] == [
+        (1, "nmto"), (1, "energy"), (1, "mix"), (2, "nmto"), (2, "energy")
+    ]
     assert all(np.isfinite(seconds) and seconds >= 0 for _, _, seconds in timings)
     assert result.iterations == 2
     assert result.total_energy == -1.0

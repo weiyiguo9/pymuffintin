@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from time import perf_counter
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
 
 from ..contracts import FloatArray
 from .density import ScalarRadialSamples
 from .kink import BoundaryJets
-from .parallel import NmtoParallel
+from .parallel import NmtoParallel, PhaseTiming, record_duration
 from .usw import RealHarmonic
 
 if TYPE_CHECKING:
@@ -19,36 +19,8 @@ if TYPE_CHECKING:
     from .omt import OmtShellReference
 
 
-PhaseTiming = Callable[[str, float], None]
-
 _MT_RADIAL_BLOCK_SIZE = 32
 _INTERSTITIAL_BLOCK_SIZE = 256
-
-
-def _record_timing(
-    timing: PhaseTiming | None,
-    phase: str,
-    started: float,
-    parallel: NmtoParallel | None,
-) -> None:
-    if parallel is None:
-        if timing is not None:
-            timing(phase, perf_counter() - started)
-        return
-    with parallel.local_stage():
-        if parallel.rank == 0 and timing is not None:
-            timing(phase, perf_counter() - started)
-
-
-def _record_duration(
-    timing: PhaseTiming | None,
-    phase: str,
-    seconds: float | None,
-    parallel: NmtoParallel,
-) -> None:
-    with parallel.local_stage():
-        if parallel.rank == 0 and timing is not None and seconds is not None:
-            timing(phase, seconds)
 
 
 def _fixed_blocks(count: int, size: int) -> list[tuple[int, int]]:
@@ -71,7 +43,7 @@ def build_nmto_potential(
         potential = native.build_regional_potential(
             density, xc=xc, angular_order=angular_order
         )
-        _record_timing(timing, "potential", started, parallel)
+        record_duration(timing, "potential", perf_counter() - started, parallel)
         return potential
 
     root = parallel.rank == 0
@@ -109,14 +81,14 @@ def build_nmto_potential(
             "is_theta",
         )
     }
-    _record_timing(timing, "potential.prepare", started, parallel)
+    record_duration(timing, "potential.prepare", perf_counter() - started, parallel)
     native_timings = prepared.timings() if root else None
     for phase, key in (
         ("potential.hartree", "hartree"),
         ("potential.xc_prepare", "xc_prepare"),
         ("potential.fft_plan", "fft_plan"),
     ):
-        _record_duration(
+        record_duration(
             timing,
             phase,
             None if not root else native_timings[key],
@@ -174,7 +146,7 @@ def build_nmto_potential(
     mt_spans = [(task[3], task[4]) for task in mt_tasks]
     parallel.publish_blocks(mt_potential, mt_spans)
     parallel.publish_blocks(mt_integrands, mt_spans)
-    _record_timing(timing, "potential.mt_xc", started, parallel)
+    record_duration(timing, "potential.mt_xc", perf_counter() - started, parallel)
 
     point_count = len(arrays["is_theta"])
     is_potential = parallel.shared_array((point_count, 4), np.float64)
@@ -195,7 +167,7 @@ def build_nmto_potential(
             )
     parallel.publish_blocks(is_potential, is_blocks)
     parallel.publish_blocks(is_integrands, is_blocks)
-    _record_timing(timing, "potential.interstitial_xc", started, parallel)
+    record_duration(timing, "potential.interstitial_xc", perf_counter() - started, parallel)
 
     started = perf_counter()
     potential = None
@@ -208,13 +180,13 @@ def build_nmto_potential(
                 is_potential,
                 is_integrands,
             )
-    _record_timing(timing, "potential.assemble", started, parallel)
+    record_duration(timing, "potential.assemble", perf_counter() - started, parallel)
     native_timings = prepared.timings() if root else None
     for phase, key in (
         ("potential.fft_transforms", "fft_transforms"),
         ("potential.xc_assemble", "xc_assemble"),
     ):
-        _record_duration(
+        record_duration(
             timing,
             phase,
             None if not root else native_timings[key],
@@ -236,7 +208,7 @@ def solve_nmto_core(
     if parallel is None:
         started = perf_counter()
         core = core_station.solve(potential)
-        _record_timing(timing, "core", started, parallel)
+        record_duration(timing, "core", perf_counter() - started, parallel)
         return core
 
     root = parallel.rank == 0
@@ -263,12 +235,12 @@ def solve_nmto_core(
             "task_radial_offsets",
         )
     }
-    _record_timing(timing, "core.prepare", started, parallel)
+    record_duration(timing, "core.prepare", perf_counter() - started, parallel)
 
     task_count = len(tasks)
     if task_count == 0:
         started = perf_counter()
-        _record_timing(timing, "core.solve", started, parallel)
+        record_duration(timing, "core.solve", perf_counter() - started, parallel)
         core = None
         started = perf_counter()
         with parallel.local_stage():
@@ -283,7 +255,7 @@ def solve_nmto_core(
                     empty,
                     np.empty((0, 2), dtype=np.float64),
                 )
-        _record_timing(timing, "core.assemble", started, parallel)
+        record_duration(timing, "core.assemble", perf_counter() - started, parallel)
         return core
     radial_count = int(arrays["task_radial_offsets"][-1]) if task_count else 0
     large = parallel.shared_array((radial_count,), np.float64)
@@ -320,7 +292,7 @@ def solve_nmto_core(
     parallel.publish_blocks(scalars, task_rows)
     parallel.publish_blocks(large, radial_spans)
     parallel.publish_blocks(small, radial_spans)
-    _record_timing(timing, "core.solve", started, parallel)
+    record_duration(timing, "core.solve", perf_counter() - started, parallel)
 
     started = perf_counter()
     core = None
@@ -335,7 +307,7 @@ def solve_nmto_core(
                 scalars[:, 3],
                 scalars[:, 4:6],
             )
-    _record_timing(timing, "core.assemble", started, parallel)
+    record_duration(timing, "core.assemble", perf_counter() - started, parallel)
     return core
 
 
@@ -382,7 +354,7 @@ def sample_nmto_radials(
             "potential_values",
         )
     }
-    _record_timing(timing, "radial.prepare", started, parallel)
+    record_duration(timing, "radial.prepare", perf_counter() - started, parallel)
 
     tasks = [
         (site, l, energy_index)
@@ -425,7 +397,7 @@ def sample_nmto_radials(
     parallel.publish_blocks(small, radial_spans)
     parallel.publish_blocks(inverse_mass, radial_spans)
     parallel.publish_blocks(boundary_jets, task_rows)
-    _record_timing(timing, "radial.solve", started, parallel)
+    record_duration(timing, "radial.solve", perf_counter() - started, parallel)
 
     radial_samples = {}
     by_site_l = {}
@@ -634,7 +606,7 @@ def sample_omt_radials(
         reference = parallel.comm.bcast(reference, root=0)
         scalars = parallel.comm.bcast(scalars, root=0)
         extended_potentials = parallel.broadcast_array(extended_potentials)
-    _record_timing(timing, "radial.reference", started, parallel)
+    record_duration(timing, "radial.reference", perf_counter() - started, parallel)
 
     counts = scalars["counts"]
     extended_counts = scalars["extended_counts"]
@@ -690,7 +662,7 @@ def sample_omt_radials(
         parallel.publish_blocks(small, radial_spans)
         parallel.publish_blocks(inverse_mass, radial_spans)
         parallel.publish_blocks(boundary_jets, task_rows)
-    _record_timing(timing, "radial.solve", started, parallel)
+    record_duration(timing, "radial.solve", perf_counter() - started, parallel)
 
     kinetic_energies = energies - reference.constant
     radial_samples: dict[tuple[int, int], ScalarRadialSamples] = {}

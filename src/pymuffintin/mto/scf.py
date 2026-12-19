@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
+from functools import partial
 from importlib import import_module
 from itertools import product
 from pathlib import Path
-from time import perf_counter
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypedDict
 
@@ -26,7 +26,7 @@ from .electrons import (
 )
 from .kink import BoundaryJets, build_kink_mesh
 from .nmto import LowdinResult, NmtoResult, build_nmto
-from .parallel import NmtoParallel
+from .parallel import NmtoParallel, PhaseTiming, timed_phase
 from .periodic import PeriodicUswGeometry, PeriodicUswSample
 from .periodic_density import PeriodicNmtoBasisEvaluator
 from .full_potential import full_potential_corrections
@@ -622,22 +622,6 @@ class _NmtoIteration:
     reference_rms: float = np.nan
 
 
-def _record_scf_timing(
-    callback: Callable[[int, str, float], None] | None,
-    iteration: int,
-    phase: str,
-    started: float,
-    parallel: NmtoParallel | None,
-) -> None:
-    if parallel is None:
-        if callback is not None:
-            callback(iteration, phase, perf_counter() - started)
-        return
-    with parallel.local_stage():
-        if parallel.rank == 0 and callback is not None:
-            callback(iteration, phase, perf_counter() - started)
-
-
 def run_nmto_scf(
     scf_input: NmtoScfInput | str | Path,
     *,
@@ -659,33 +643,25 @@ def run_nmto_scf(
     native = scf_input.native
     settings = scf_input.settings
     density = scf_input.initial_density
-    mixer = None
     previous_total = None
     energy_history = []
     convergence_history = []
     valence_normalization_history = []
     reference_constant_history = []
     reference_rms_history = []
-    for iteration in range(1, settings.max_iterations + 1):
-        context = nullcontext(None) if comm is None else NmtoParallel(comm)
-        with context as parallel:
-            root = parallel is None or parallel.rank == 0
-            timing = (
-                None
-                if timing_callback is None
-                else lambda phase, seconds: timing_callback(iteration, phase, seconds)
-            )
-            stage = nullcontext() if parallel is None else parallel.local_stage()
-            with stage:
-                if root:
-                    if iteration == 1:
-                        mixer = (
-                            native.DensityMixer.linear(settings.mixing)
-                            if settings.mixing_kind == "linear"
-                            else native.DensityMixer.pulay_anderson(
-                                settings.mixing, settings.mixing_history
-                            )
-                        )
+    with nullcontext() if comm is None else NmtoParallel(comm) as parallel:
+        root = parallel is None or parallel.rank == 0
+        with nullcontext() if parallel is None else parallel.local_stage():
+            if root:
+                mixer = (
+                    native.DensityMixer.linear(settings.mixing)
+                    if settings.mixing_kind == "linear"
+                    else native.DensityMixer.pulay_anderson(
+                        settings.mixing, settings.mixing_history
+                    )
+                )
+        for iteration in range(1, settings.max_iterations + 1):
+            timing = None if timing_callback is None else partial(timing_callback, iteration)
             potential = build_nmto_potential(
                 native,
                 density if root else None,
@@ -701,66 +677,48 @@ def run_nmto_scf(
                 parallel=parallel,
                 timing=timing,
             )
-            started = perf_counter()
-            if parallel is None:
+            with timed_phase("nmto", timing, parallel):
                 current = _solve_nmto_iteration(
-                    scf_input,
-                    potential,
-                    core,
-                    timing=timing,
+                    scf_input, potential, core, parallel=parallel, timing=timing
                 )
-            else:
-                current = _solve_nmto_iteration(
-                    scf_input,
-                    potential,
-                    core,
-                    parallel=parallel,
-                    timing=timing,
-                )
-            _record_scf_timing(
-                timing_callback, iteration, "nmto", started, parallel
-            )
             valence_normalization_history.append(current.valence_normalization)
             reference_constant_history.append(current.reference_constant)
             reference_rms_history.append(current.reference_rms)
-            iteration_state = None
-            started = perf_counter()
-            stage = nullcontext() if parallel is None else parallel.local_stage()
-            with stage:
-                if root:
-                    energy = native.evaluate_total_energy(
-                        potential,
-                        current.output_density,
-                        current.occupations.band_energy,
-                        core.core_eigenvalue_sum,
-                        current.occupations.minus_temperature_entropy,
-                        previous_total,
-                    )
-                    total = float(energy.total)
-                    density_rms = float(energy.density_rms)
-                    energy_change = (
-                        None
-                        if energy.energy_change is None
-                        else float(energy.energy_change)
-                    )
-                    change = np.inf if energy_change is None else abs(energy_change)
-                    converged = (
-                        density_rms <= settings.density_tolerance
-                        and energy_change is not None
-                        and change <= settings.energy_tolerance
-                    )
-                    iteration_state = (
-                        total,
-                        density_rms,
-                        energy_change,
-                        change,
-                        converged,
-                    )
-            if parallel is not None:
-                iteration_state = parallel.comm.bcast(iteration_state, root=0)
-            _record_scf_timing(
-                timing_callback, iteration, "energy", started, parallel
-            )
+            with timed_phase("energy", timing, parallel):
+                iteration_state = None
+                stage = nullcontext() if parallel is None else parallel.local_stage()
+                with stage:
+                    if root:
+                        energy = native.evaluate_total_energy(
+                            potential,
+                            current.output_density,
+                            current.occupations.band_energy,
+                            core.core_eigenvalue_sum,
+                            current.occupations.minus_temperature_entropy,
+                            previous_total,
+                        )
+                        total = float(energy.total)
+                        density_rms = float(energy.density_rms)
+                        energy_change = (
+                            None
+                            if energy.energy_change is None
+                            else float(energy.energy_change)
+                        )
+                        change = np.inf if energy_change is None else abs(energy_change)
+                        converged = (
+                            density_rms <= settings.density_tolerance
+                            and energy_change is not None
+                            and change <= settings.energy_tolerance
+                        )
+                        iteration_state = (
+                            total,
+                            density_rms,
+                            energy_change,
+                            change,
+                            converged,
+                        )
+                if parallel is not None:
+                    iteration_state = parallel.comm.bcast(iteration_state, root=0)
             total, density_rms, energy_change, change, converged = iteration_state
             energy_history.append(total)
             convergence_history.append((density_rms, change))
@@ -802,14 +760,12 @@ def run_nmto_scf(
                     k_sampling=scf_input.k_mesh_reduction,
                     _restart_checkpoint=restart_checkpoint,
                 )
-            stage = nullcontext() if parallel is None else parallel.local_stage()
-            started = perf_counter()
-            with stage:
-                if root:
-                    density = mixer.step(density, current.output_density).density()
-            _record_scf_timing(
-                timing_callback, iteration, "mix", started, parallel
-            )
+            with timed_phase("mix", timing, parallel):
+                with nullcontext() if parallel is None else parallel.local_stage():
+                    if root:
+                        density = mixer.step(density, current.output_density).density()
+            if parallel is not None:
+                parallel.release_windows()
             previous_total = total
     raise RuntimeError(
         f"NMTO SCF did not converge after {settings.max_iterations} iterations; "
@@ -933,7 +889,7 @@ def _solve_nmto_iteration(
     core: object | None,
     *,
     parallel: NmtoParallel | None = None,
-    timing: Callable[[str, float], None] | None = None,
+    timing: PhaseTiming | None = None,
 ) -> _NmtoIteration:
     settings = scf_input.settings
     direct = scf_input.lattice
@@ -954,37 +910,33 @@ def _solve_nmto_iteration(
     potential_samples = None
     reference_rms = np.nan
     if settings.reference_potential == "omt":
-        started = perf_counter()
-        (
-            reference,
-            radial_samples,
-            jets,
-            interstitial_zero,
-            potential_samples,
-        ) = sample_omt_radials(
-            scf_input.native,
-            potential,
-            scf_input.radial_equations,
-            settings.energy_mesh,
-            settings.l_max,
-            channels,
-            direct,
-            scf_input.fractional_positions,
-            scf_input.muffin_tin_radii,
-            scf_input.potential_sphere_radii,
-            settings.matrix_angular_order,
-            parallel=parallel,
-            timing=timing,
-        )
+        with nullcontext() if parallel is not None else timed_phase("radial", timing, None):
+            (
+                reference,
+                radial_samples,
+                jets,
+                interstitial_zero,
+                potential_samples,
+            ) = sample_omt_radials(
+                scf_input.native,
+                potential,
+                scf_input.radial_equations,
+                settings.energy_mesh,
+                settings.l_max,
+                channels,
+                direct,
+                scf_input.fractional_positions,
+                scf_input.muffin_tin_radii,
+                scf_input.potential_sphere_radii,
+                settings.matrix_angular_order,
+                parallel=parallel,
+                timing=timing,
+            )
         reference_rms = reference.diagnostics.weighted_rms
         exported_potential = None
-        if parallel is None and timing is not None:
-            timing("radial", perf_counter() - started)
     elif parallel is None:
-        started = perf_counter()
-        radial_samples, jets = _current_radials(scf_input, potential, channels)
-        if timing is not None:
-            timing("radial", perf_counter() - started)
+        with timed_phase("radial", timing, None):
+            radial_samples, jets = _current_radials(scf_input, potential, channels)
         exported_potential = potential.export_interstitial()
         zero = np.flatnonzero(np.all(exported_potential["g_vectors"] == 0, axis=1))
         if len(zero) != 1:
@@ -1007,39 +959,25 @@ def _solve_nmto_iteration(
             if parallel.rank == 0:
                 exported_potential = potential.export_interstitial()
     interstitial_energies = np.asarray(settings.energy_mesh) - interstitial_zero
-    started = perf_counter()
-    periodic_samples = _periodic_samples(
-        direct,
-        site_cartesian,
-        scf_input.muffin_tin_radii,
-        channels,
-        k_cartesian,
-        interstitial_energies,
-        settings,
-        parallel,
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.periodic_samples", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.periodic_samples", perf_counter() - started)
+    with timed_phase("nmto.periodic_samples", timing, parallel):
+        periodic_samples = _periodic_samples(
+            direct,
+            site_cartesian,
+            scf_input.muffin_tin_radii,
+            channels,
+            k_cartesian,
+            interstitial_energies,
+            settings,
+            parallel,
+        )
 
-    started = perf_counter()
-    results = _periodic_nmto_results(
-        periodic_samples,
-        settings.energy_mesh,
-        jets,
-        parallel,
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.matrices", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.matrices", perf_counter() - started)
+    with timed_phase("nmto.matrices", timing, parallel):
+        results = _periodic_nmto_results(
+            periodic_samples,
+            settings.energy_mesh,
+            jets,
+            parallel,
+        )
 
     if parallel is None:
         core_electrons = float(np.sum(core.requested_charges()))
@@ -1049,17 +987,10 @@ def _solve_nmto_iteration(
             if parallel.rank == 0:
                 core_electrons = float(np.sum(core.requested_charges()))
         core_electrons = parallel.comm.bcast(core_electrons, root=0)
-    started = perf_counter()
-    bands, occupations = _bands_and_occupations(
-        results, k_weights, settings, core_electrons, parallel
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.bands.initial", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.bands.initial", perf_counter() - started)
+    with timed_phase("nmto.bands.initial", timing, parallel):
+        bands, occupations = _bands_and_occupations(
+            results, k_weights, settings, core_electrons, parallel
+        )
 
     evaluator = PeriodicNmtoBasisEvaluator(
         direct_lattice=direct,
@@ -1083,23 +1014,16 @@ def _solve_nmto_iteration(
         ),
         potential_sphere_radii=scf_input.potential_sphere_radii,
     )
-    started = perf_counter()
-    corrections = full_potential_corrections(
-        evaluator,
-        exported_potential,
-        interstitial_zero,
-        angular_order=settings.matrix_angular_order,
-        parallel=parallel,
-        reference=reference,
-        samples=potential_samples,
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.full_potential", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.full_potential", perf_counter() - started)
+    with timed_phase("nmto.full_potential", timing, parallel):
+        corrections = full_potential_corrections(
+            evaluator,
+            exported_potential,
+            interstitial_zero,
+            angular_order=settings.matrix_angular_order,
+            parallel=parallel,
+            reference=reference,
+            samples=potential_samples,
+        )
 
     results = tuple(
         replace(
@@ -1115,62 +1039,41 @@ def _solve_nmto_iteration(
         )
         for result, correction in zip(results, corrections, strict=True)
     )
-    started = perf_counter()
-    bands, occupations = _bands_and_occupations(
-        results, k_weights, settings, core_electrons, parallel
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.bands.corrected", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.bands.corrected", perf_counter() - started)
+    with timed_phase("nmto.bands.corrected", timing, parallel):
+        bands, occupations = _bands_and_occupations(
+            results, k_weights, settings, core_electrons, parallel
+        )
 
     evaluator = replace(evaluator, results=results, bands=bands, occupations=occupations)
-    started = perf_counter()
-    valence = assemble_nmto_regional_density(
-        scf_input.native,
-        scf_input.structure,
-        scf_input.field_layout,
-        scf_input.g_vectors,
-        scf_input.density_l_max,
-        evaluator,
-        parallel=parallel,
-    )
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.density", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.density", perf_counter() - started)
+    with timed_phase("nmto.density", timing, parallel):
+        valence = assemble_nmto_regional_density(
+            scf_input.native,
+            scf_input.structure,
+            scf_input.field_layout,
+            scf_input.g_vectors,
+            scf_input.density_l_max,
+            evaluator,
+            parallel=parallel,
+        )
 
-    started = perf_counter()
-    if parallel is None:
-        represented_electrons = float(valence.electron_count())
-        valence_normalization = occupations.electron_count / represented_electrons
-        zero = valence.difference(valence)
-        valence = zero.add_scaled(valence_normalization, valence)
-        output_density = valence.add_scaled(1.0, core.density())
-    else:
-        valence_normalization = None
-        output_density = None
-        with parallel.local_stage():
-            if parallel.rank == 0:
-                represented_electrons = float(valence.electron_count())
-                valence_normalization = occupations.electron_count / represented_electrons
-                zero = valence.difference(valence)
-                valence = zero.add_scaled(valence_normalization, valence)
-                output_density = valence.add_scaled(1.0, core.density())
-        valence_normalization = parallel.comm.bcast(valence_normalization, root=0)
-    if parallel is None:
-        if timing is not None:
-            timing("nmto.density.normalization", perf_counter() - started)
-    else:
-        with parallel.local_stage():
-            if parallel.rank == 0 and timing is not None:
-                timing("nmto.density.normalization", perf_counter() - started)
+    with timed_phase("nmto.density.normalization", timing, parallel):
+        if parallel is None:
+            represented_electrons = float(valence.electron_count())
+            valence_normalization = occupations.electron_count / represented_electrons
+            zero = valence.difference(valence)
+            valence = zero.add_scaled(valence_normalization, valence)
+            output_density = valence.add_scaled(1.0, core.density())
+        else:
+            valence_normalization = None
+            output_density = None
+            with parallel.local_stage():
+                if parallel.rank == 0:
+                    represented_electrons = float(valence.electron_count())
+                    valence_normalization = occupations.electron_count / represented_electrons
+                    zero = valence.difference(valence)
+                    valence = zero.add_scaled(valence_normalization, valence)
+                    output_density = valence.add_scaled(1.0, core.density())
+            valence_normalization = parallel.comm.bcast(valence_normalization, root=0)
     return _NmtoIteration(
         bands,
         occupations,
