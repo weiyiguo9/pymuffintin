@@ -1,7 +1,7 @@
 """Correctness-first continuous-source DMK-lite for free-space Coulomb.
 
 The solver keeps the DMK telescoping kernel split, but evaluates every smooth
-Gaussian band directly with separable leaf-polynomial transforms.  It does not
+Gaussian band directly with tensor Gauss cubature. It does not
 yet implement the short plane-wave translations or the upward/downward passes
 needed for an asymptotically fast DMK implementation.
 """
@@ -15,11 +15,9 @@ from typing import Callable
 import numpy as np
 from numpy.typing import NDArray
 
-from pymuffintin.contracts import require_array
-
-from .density import DensityArray, LeafDensity, _density_partition, _quadrature_rule
+from .density import DensityArray, LeafDensity, _evaluate, _quadrature_rule
 from .kernels import CoulombKernelSplit
-from .tree import OPEN, AdaptiveTree, LeafBox
+from .tree import OPEN
 
 
 FloatArray = NDArray[np.float64]
@@ -28,26 +26,25 @@ RadialKernel = Callable[[FloatArray], FloatArray]
 
 @dataclass(frozen=True)
 class ContinuousDmk:
-    """Apply ``1/r`` to tensor-product Legendre densities on dyadic leaves.
+    """Apply ``1/r`` to first-kind Chebyshev densities on a dyadic tree.
 
     Smooth coarse and correction bands are continuous Gaussian convolutions;
     the singular local remainder is integrated with a Duffy transform when a
-    target lies in the source leaf.
+    target lies near the source leaf.
     """
 
-    root: LeafBox
-    densities: tuple[LeafDensity, ...]
+    density: LeafDensity
     tolerance: float = 1.0e-10
     gaussian_order: int = 16
     source_quadrature_order: int = 16
     local_quadrature_order: int = 10
-    tree: AdaptiveTree = field(init=False)
     kernel_splits: tuple[CoulombKernelSplit, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        tree, densities = _density_partition(self.root, self.densities, periodic=OPEN)
-        object.__setattr__(self, "tree", tree)
-        object.__setattr__(self, "densities", densities)
+        if not isinstance(self.density, LeafDensity):
+            raise TypeError("density must be a LeafDensity")
+        tree = self.density.tree
+        tree.require_boundary(OPEN)
         if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
             raise ValueError("tolerance must lie strictly between zero and one")
         for name, value in (
@@ -57,15 +54,14 @@ class ContinuousDmk:
         ):
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive int")
-        polynomial_order = max(max(density.coefficients.shape) for density in self.densities)
-        if self.source_quadrature_order < polynomial_order:
-            raise ValueError("source_quadrature_order must cover every Legendre coefficient")
-        if self.local_quadrature_order < polynomial_order:
-            raise ValueError("local_quadrature_order must cover every Legendre coefficient")
+        if self.source_quadrature_order < self.density.order:
+            raise ValueError("source_quadrature_order must cover every Chebyshev coefficient")
+        if self.local_quadrature_order < self.density.order:
+            raise ValueError("local_quadrature_order must cover every Chebyshev coefficient")
 
         splits = tuple(
             CoulombKernelSplit(
-                root_width=self.root.width,
+                root_width=tree.width,
                 max_level=level,
                 tolerance=self.tolerance,
                 gaussian_order=self.gaussian_order,
@@ -75,82 +71,113 @@ class ContinuousDmk:
         object.__setattr__(self, "kernel_splits", splits)
 
     def apply(self, targets: FloatArray) -> DensityArray:
-        """Return the free-space Coulomb potential at ``targets``."""
-        targets = require_array("targets", targets, np.float64, (None, 3))
-        dtype = np.result_type(*(density.coefficients.dtype for density in self.densities))
-        potential = np.zeros(targets.shape[0], dtype=dtype)
+        """Return the free-space Coulomb potential at external xyz targets."""
+        tree = self.density.tree
+        local_targets = tree.local_coordinates(targets)
+        coefficients_by_leaf = self.density.coefficients
+        potential = np.zeros(local_targets.shape[0], dtype=coefficients_by_leaf.dtype)
 
-        for density, level in zip(self.densities, self.tree.levels, strict=True):
-            split = self.kernel_splits[level]
-            potential += density.radial_potential(
-                targets,
-                split.coarse_kernel,
-                self.source_quadrature_order,
+        if not local_targets.shape[0]:
+            return potential
+
+        nodes, weights = _quadrature_rule(self.source_quadrature_order)
+        x, y, z = np.meshgrid(nodes, nodes, nodes, indexing="ij")
+        source_coordinates = np.stack((x.ravel(), y.ravel(), z.ravel()), axis=1)
+        wx, wy, wz = np.meshgrid(weights, weights, weights, indexing="ij")
+        quadrature_weights = (wx * wy * wz).ravel()
+
+        for coefficients, center, width, level in zip(
+            coefficients_by_leaf,
+            tree.local_centers,
+            tree.widths,
+            tree.levels,
+            strict=True,
+        ):
+            half_width = 0.5 * width
+            source_points = center[None, :] + half_width * source_coordinates
+            weighted_density = (
+                half_width**3
+                * quadrature_weights
+                * _evaluate(coefficients, source_coordinates)
             )
-            for band in split.correction_bands:
-                selected = _distances_to_box(targets, density.box) <= band.cutoff_radius
-                if not np.any(selected):
-                    continue
-                band_targets = targets[selected]
-                for inverse_length, weight in zip(band.nodes, band.weights, strict=True):
-                    potential[selected] += weight * density.gaussian_potential(
-                        band_targets,
-                        float(inverse_length),
-                        self.source_quadrature_order,
-                    )
-
-        for density, level in zip(self.densities, self.tree.levels, strict=True):
+            distances = np.linalg.norm(
+                local_targets[:, None, :] - source_points[None, :, :], axis=2
+            )
             split = self.kernel_splits[level]
-            for target_index, target in enumerate(targets):
-                if density.box.distance_to(target) <= split.local_cutoff_radius:
-                    potential[target_index] += _local_remainder_integral(
-                        density,
-                        target,
-                        split.local_kernel,
-                        self.local_quadrature_order,
-                    )
+            potential += split.coarse_kernel(distances) @ weighted_density
+
+            box_distances = _distances_to_box(local_targets, center, width)
+            for band in split.correction_bands:
+                selected = box_distances <= band.cutoff_radius
+                if np.any(selected):
+                    potential[selected] += band.evaluate(distances[selected]) @ weighted_density
+
+            for target_index in np.flatnonzero(
+                box_distances <= split.local_cutoff_radius
+            ):
+                potential[target_index] += _local_remainder_integral(
+                    coefficients,
+                    center,
+                    float(width),
+                    local_targets[target_index],
+                    split.local_kernel,
+                    self.local_quadrature_order,
+                )
         return potential
 
 
-def _distances_to_box(targets: FloatArray, box: LeafBox) -> FloatArray:
+def _distances_to_box(targets: FloatArray, center: FloatArray, width: float) -> FloatArray:
+    half_width = 0.5 * width
     displacement = np.maximum(
-        np.maximum(box.lower[None, :] - targets, targets - box.upper[None, :]),
+        np.maximum(center[None, :] - half_width - targets, targets - center[None, :] - half_width),
         0.0,
     )
     return np.linalg.norm(displacement, axis=1)
 
 
 def _local_remainder_integral(
-    density: LeafDensity,
+    coefficients: DensityArray,
+    center: FloatArray,
+    width: float,
     target: FloatArray,
     kernel: RadialKernel,
     order: int,
 ) -> np.generic:
-    box = density.box
-    if box.distance_to(target) <= box.width:
-        return _duffy_local_integral(density, target, kernel, order)
-    return _smooth_local_integral(density, target, kernel, order)
+    half_width = 0.5 * width
+    lower = center - half_width
+    upper = center + half_width
+    distance = np.linalg.norm(np.maximum(np.maximum(lower - target, target - upper), 0.0))
+    if distance <= width:
+        return _duffy_local_integral(coefficients, center, width, target, kernel, order)
+    return _smooth_local_integral(coefficients, center, width, target, kernel, order)
 
 
 def _smooth_local_integral(
-    density: LeafDensity,
+    coefficients: DensityArray,
+    center: FloatArray,
+    width: float,
     target: FloatArray,
     kernel: RadialKernel,
     order: int,
 ) -> np.generic:
     nodes, weights = _quadrature_rule(order)
-    half_width = 0.5 * density.box.width
-    axes = [density.box.center[axis] + half_width * nodes for axis in range(3)]
-    x, y, z = np.meshgrid(*axes, indexing="ij")
-    points = np.stack((x.ravel(), y.ravel(), z.ravel()), axis=1)
+    x, y, z = np.meshgrid(nodes, nodes, nodes, indexing="ij")
+    source_coordinates = np.stack((x.ravel(), y.ravel(), z.ravel()), axis=1)
     wx, wy, wz = np.meshgrid(weights, weights, weights, indexing="ij")
-    volume_weights = (half_width**3) * (wx * wy * wz).ravel()
-    distances = np.linalg.norm(points - target[None, :], axis=1)
-    return np.sum(volume_weights * kernel(distances) * density.evaluate(points))
+    volume_weights = (0.5 * width) ** 3 * (wx * wy * wz).ravel()
+    source_points = center[None, :] + 0.5 * width * source_coordinates
+    distances = np.linalg.norm(source_points - target[None, :], axis=1)
+    return np.sum(
+        volume_weights
+        * kernel(distances)
+        * _evaluate(coefficients, source_coordinates)
+    )
 
 
 def _duffy_local_integral(
-    density: LeafDensity,
+    coefficients: DensityArray,
+    center: FloatArray,
+    width: float,
     target: FloatArray,
     kernel: RadialKernel,
     order: int,
@@ -166,10 +193,13 @@ def _duffy_local_integral(
     w = w.ravel()
     tensor_weights = (wu * wv * ww).ravel()
 
-    anchor = np.clip(target, density.box.lower, density.box.upper)
-    negative_lengths = anchor - density.box.lower
-    positive_lengths = density.box.upper - anchor
-    result = np.zeros((), dtype=density.coefficients.dtype)
+    half_width = 0.5 * width
+    lower = center - half_width
+    upper = center + half_width
+    anchor = np.clip(target, lower, upper)
+    negative_lengths = anchor - lower
+    positive_lengths = upper - anchor
+    result = np.zeros((), dtype=coefficients.dtype)
 
     for positive in product((False, True), repeat=3):
         lengths = np.array(
@@ -189,10 +219,11 @@ def _duffy_local_integral(
             points = anchor[None, :] + normalized * (signs * lengths)[None, :]
             distances = np.linalg.norm(points - target[None, :], axis=1)
             jacobian = chart_volume * np.square(u)
+            source_coordinates = (points - center[None, :]) / half_width
             result += np.sum(
                 tensor_weights
                 * jacobian
                 * kernel(distances)
-                * density.evaluate(points)
+                * _evaluate(coefficients, source_coordinates)
             )
     return result[()]

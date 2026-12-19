@@ -22,7 +22,8 @@ from numpy.typing import NDArray
 import libmuffintin as mt
 from pymuffintin import RegionalScalarSampler
 from pymuffintin.coulomb import (
-    LeafBox,
+    AdaptiveTree,
+    LeafDensity,
     project_density,
 )
 from pymuffintin.mto import (
@@ -211,7 +212,7 @@ def main() -> None:
     parser.add_argument("--points-per-segment", type=int, default=11)
     parser.add_argument("--band-count", type=int, default=6)
     parser.add_argument("--dmk-level", type=int, default=2)
-    parser.add_argument("--dmk-degree-count", type=int, default=3)
+    parser.add_argument("--dmk-order", type=int, default=3)
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=False)
 
@@ -262,36 +263,39 @@ def main() -> None:
     conventional = supercell @ direct
     conventional_width = float(np.mean(np.diag(conventional)))
     np.testing.assert_allclose(conventional, conventional_width * np.eye(3), atol=1.0e-12)
-    root = LeafBox(
-        center=np.full(3, 0.5 * conventional_width, dtype=np.float64),
-        width=conventional_width,
-    )
-    densities, removed_mean = project_density(
-        root,
-        sampler,
+    tree = AdaptiveTree.uniform(
+        origin=np.zeros(3, dtype=np.float64),
+        lattice=conventional_width * np.eye(3, dtype=np.float64),
         level=args.dmk_level,
-        degree_count=args.dmk_degree_count,
-        quadrature_order=max(args.dmk_degree_count + 2, 6),
-        remove_mean=True,
+        periodic=(True, True, True),
     )
-    leaf_centers = np.asarray([density.box.center for density in densities], dtype=np.float64)
+    density = project_density(
+        tree,
+        sampler,
+        order=args.dmk_order,
+    )
+    removed_mean = density.integral() / tree.width**3
+    coefficients = density.coefficients.copy()
+    coefficients[:, 0, 0, 0] -= removed_mean
+    density = LeafDensity(tree, coefficients)
+    leaf_centers = tree.centers
     targets = conventional_width * np.mod(TARGETS_FRACTIONAL, 1.0)
-    dmk_source = args.output_dir / "diamond_dmk_source.npz"
-    dmk_result = args.output_dir / "diamond_dmk_result.npz"
-    leaf_coefficients = np.stack(tuple(density.coefficients for density in densities))
+    dmk_source = args.output_dir / "diamond_dmk_source_chebyshev.npz"
+    dmk_result = args.output_dir / "diamond_dmk_result_chebyshev.npz"
+    leaf_coefficients = density.coefficients
     np.savez(
         dmk_source,
-        root_center=root.center,
-        root_width=np.asarray(root.width),
-        leaf_centers=leaf_centers,
-        leaf_width=np.asarray(densities[0].box.width),
-        leaf_coefficients=leaf_coefficients,
+        coefficient_basis=np.asarray("first_kind_chebyshev"),
+        tree_origin=tree.origin,
+        tree_lattice=tree.lattice,
+        tree_level=np.asarray(args.dmk_level),
+        density_chebyshev_coefficients=leaf_coefficients,
+        pre_removed_mean=np.asarray(removed_mean),
         targets=targets,
         tolerance=np.asarray(1.0e-6),
         source_quadrature_order=np.asarray(12),
         local_quadrature_order=np.asarray(8),
         gaussian_order=np.asarray(12),
-        interpolation_order=np.asarray(12),
     )
     subprocess.run(
         [
@@ -347,12 +351,13 @@ def main() -> None:
         **nmto_metadata,
         conventional_width=np.asarray(conventional_width),
         dmk_level=np.asarray(args.dmk_level),
-        dmk_degree_count=np.asarray(args.dmk_degree_count),
+        dmk_order=np.asarray(args.dmk_order),
         dmk_removed_mean=np.asarray(removed_mean),
         dmk_leaf_centers=leaf_centers,
         dmk_target_fractional=np.mod(TARGETS_FRACTIONAL, 1.0),
         dmk_target_cartesian=targets,
-        dmk_leaf_coefficients=leaf_coefficients,
+        dmk_coefficient_basis=np.asarray("first_kind_chebyshev"),
+        dmk_chebyshev_coefficients=leaf_coefficients,
         fast_dmk_potential=fast_potential,
         dense_dmk_potential=dense_potential,
         dmk_maximum_absolute_error=np.asarray(np.max(np.abs(dmk_difference))),

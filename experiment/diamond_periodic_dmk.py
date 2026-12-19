@@ -10,7 +10,7 @@ import tomllib
 import numpy as np
 from numpy.typing import NDArray
 
-from pymuffintin.coulomb import LeafBox, LeafDensity, PeriodicDmk
+from pymuffintin.coulomb import AdaptiveTree, PeriodicDmk, project_density
 from pymuffintin.tensor import contract
 
 
@@ -27,6 +27,14 @@ TARGETS_FRACTIONAL = np.asarray(
     ],
     dtype=np.float64,
 )
+
+
+def _manufactured_density(
+    points: NDArray[np.float64], origin: NDArray[np.float64], width: float
+) -> NDArray[np.float64]:
+    coordinates = 2.0 * (points - origin) / width - 1.0
+    p2 = 0.5 * (3.0 * coordinates**2 - 1.0)
+    return np.asarray(np.prod(p2, axis=1) / width**3, dtype=np.float64)
 
 
 def _conventional_width(checkpoint: Path) -> float:
@@ -75,12 +83,20 @@ def main() -> None:
     args = parser.parse_args()
 
     width = _conventional_width(args.checkpoint)
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=width)
-    coefficients = np.zeros((3, 3, 3), dtype=np.float64)
-    coefficients[2, 2, 2] = width**-3
+    origin = np.full(3, -0.5 * width, dtype=np.float64)
+    tree = AdaptiveTree.uniform(
+        origin=origin,
+        lattice=width * np.eye(3, dtype=np.float64),
+        level=0,
+        periodic=(True, True, True),
+    )
+    density = project_density(
+        tree,
+        lambda points: _manufactured_density(points, origin, width),
+        order=3,
+    )
     solver = PeriodicDmk(
-        root=root,
-        densities=(LeafDensity(root, coefficients),),
+        density=density,
         tolerance=1.0e-12,
         source_quadrature_order=20,
         local_quadrature_order=14,
@@ -95,8 +111,9 @@ def main() -> None:
     np.savez(
         args.output,
         scope=np.asarray("diamond-sized conventional-cube 3D periodic Hartree kernel"),
+        coefficient_basis=np.asarray("first_kind_chebyshev"),
         conventional_width=np.asarray(width),
-        source_legendre_coefficients=coefficients,
+        source_chebyshev_coefficients=density.coefficients,
         target_fractional=TARGETS_FRACTIONAL,
         target_cartesian=targets,
         dmk_potential=dmk,

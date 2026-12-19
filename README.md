@@ -49,7 +49,7 @@ $k\,N_{\mathrm{orb}}^2 + i\,N_{\mathrm{orb}} + j$ used throughout.
 | `auxiliary.lri` | Muffin-tin local-RI auxiliary fitting via a per-site overlap eigendecomposition. |
 | `auxiliary.thc` | Weighted deterministic QRCP interpolative separable density fitting (ISDF) for the interstitial region. |
 | `auxiliary.hybrid` | Concatenates a muffin-tin local-RI block with an interstitial THC block into one hybrid auxiliary representation, including the muffin-tin/interstitial cross block. |
-| `coulomb` | Free-space and cubic-periodic 3D continuous-source DMK-lite over tensor-product Legendre leaf densities. |
+| `coulomb` | Free-space and cubic-periodic continuous-source DMK with first-kind Chebyshev fields on balanced octrees. |
 | `mto` | Real-harmonic unitary spherical waves, screened slope matrices, and value-and-derivative interpolation. |
 | `regional` | Point sampling of exported interstitial-Fourier plus muffin-tin radial scalar fields. |
 | `symmetry` | Unified `SymmetryDataset` mirroring the Rust `muffintin_symmetry` IR, detected via spglib, with spgrep little-group scalar and spinor irrep helpers. |
@@ -57,69 +57,70 @@ $k\,N_{\mathrm{orb}}^2 + i\,N_{\mathrm{orb}} + j$ used throughout.
 | `mbpt.hf` | Fixed-orbital Fock exchange and reference-versus-trial ablation. |
 | `tensor` | Backend-neutral contraction IR and host-side linear-algebra primitives; see "Tensor backend" below. |
 
-## Continuous Coulomb DMK-lite
+## Continuous Coulomb DMK
 
-`AdaptiveTree.uniform(root, level, periodic=...)` starts a cubic partition.
-For an existing partition, pass `AdaptiveTree(root, levels, indices, periodic=...)`
-with integer dyadic coordinates at each leaf's own level. Leaf arrays are
-Morton ordered. Each entry in `layers` indexes one level; `leaf_ids` maps
+`AdaptiveTree.uniform(origin, lattice, level, periodic=...)` starts a cubic
+partition. The origin is the lower corner; the three lattice vectors are
+rows. A rotated cube is valid. The three booleans in `periodic` control
+balance and point wrapping independently. The solvers currently require
+either three open axes (the default) or three periodic axes.
+
+For an existing partition, pass `AdaptiveTree(origin, lattice, levels, indices,
+periodic=...)` with integer coordinates at each leaf's own level. Leaf arrays
+are Morton ordered. Each entry in `layers` indexes one level; `leaf_ids` maps
 its rows to leaf data or $-1$ for internal cells. Each internal cell owns
 eight consecutive rows in the next level, with the z bit varying fastest.
 
 `refine(mask, max_level=...)` splits marked leaves once and completes 2:1
-balance at faces, edges and corners. Both balance and `locate` wrap only
-the axes selected by the three booleans in `periodic` (all open by default).
-The ceiling is mandatory and the Morton representation supports levels 0–20.
-`coarsen(mask)` merges only complete marked sibling groups that preserve
-balance. `union(other)` takes the common refinement on the same root with
-the same boundary conditions. All masks index the current Morton order.
+balance at faces, edges and corners. The ceiling is mandatory and the Morton
+representation supports levels 0–20. `coarsen(mask)` merges complete marked
+sibling groups that preserve balance. `union(other)` takes the common
+refinement on the same cell with the same boundary conditions. All masks
+index the current Morton order.
 
-`pymuffintin.coulomb.ContinuousDmk` applies the free-space `1/r` kernel to
-piecewise tensor-product Legendre densities on a complete, validated 2:1
-dyadic leaf partition. It uses the telescoping Coulomb split
+`project_density(tree, callable, order=p)` samples Cartesian points by
+level on ascending first-kind Chebyshev nodes and returns a `LeafDensity`.
+It stores the same layout as `LeafField`: a real or complex DCT-II coefficient
+array of shape `(n_leaves, p, p, p)`. `leaf_nodes` and `values()` use the same
+flattening order. `evaluate` samples the local polynomial, `refined` transfers
+it exactly to a finer tree, and `inner` uses the unweighted Chebyshev Gram
+matrix on the common refinement.
 
-```text
-coarse Gaussian band
-  + dyadic Gaussian correction bands
-  + localized erfc(r) / r remainder
+```python
+import numpy as np
+from pymuffintin.coulomb import AdaptiveTree, FastPeriodicDmk, project_density
+
+tree = AdaptiveTree.uniform(np.zeros(3), np.eye(3), 1, periodic=(True,) * 3)
+rho = project_density(tree, lambda xyz: np.sin(2 * np.pi * xyz[:, 0]), order=6)
+solver = FastPeriodicDmk(rho, tolerance=1e-8)
+potential = solver.apply(np.array([[0.25, 0.5, 0.5]]))
 ```
 
-Each smooth Gaussian convolution is evaluated with three one-dimensional NumPy
-matrix products followed by a fixed contraction through `tensor.contract`; a
-boundary-projected Duffy cubature handles singular and near-singular local
-remainder interactions. This is a correctness-first DMK-lite
-reference. It does not yet implement DMK's short plane-wave translations or
-upward/downward passes, so no linear-complexity claim is made.
+Both periodic solvers bound the original integrated charge by
+`charge_tolerance` (electrons per cell, by default the solver tolerance).
+They expose the signed `pre_removal_charge` and subtract the cell mean from
+the constant coefficient on every leaf of a copy. The input is unchanged.
 
-`pymuffintin.coulomb.PeriodicDmk` reuses the same leaf/tree contract for a
-three-dimensional cubic cell. Its top level is the neutral, zero-mean Ewald
-decomposition: a real-space `erfc(alpha*r)/r` image sum plus the reciprocal
-`k != 0` Coulomb multiplier. Reciprocal leaf moments and target evaluation are
-dense tensor transforms in this reference implementation.
+| Solver | Smooth part | Boundary |
+|---|---|---|
+| `ContinuousDmk` | Direct Gaussian-band cubature | Open |
+| `PeriodicDmk` | Direct real-space and dense reciprocal Ewald sums | Periodic |
+| `FastDmk` | Upward moments, sparse axis sweeps and downward interpolation | Open |
+| `FastPeriodicDmk` | Same sweeps with periodic images and a FINUFFT reciprocal sum | Periodic |
 
-`project_density` supplies the common cubic density boundary used by the
-periodic reference and fast implementations: it projects a scalar callable
-onto uniform dyadic tensor-Legendre leaves and can remove the volume-weighted
-zero mode required by the periodic Green function.
+The fast solvers use a common dyadic Gaussian split. With
+$s=\sqrt{-\log(\mathrm{tolerance})}$ a correction band on width $h$
+covers $[s/(4h),s/(2h)]$. The proxy order is the larger of the leaf order
+and twice the requested number of decimal digits (16 at $10^{-8}$ and
+20 at $10^{-10}$). This is an interpolation rule, not a guarantee on the
+total potential error. Same-level work counts measure one-axis translations,
+not full box pairs. Point-target near fields still use Duffy cubature.
 
-Both classes are low-level density-to-potential reference kernels. They do not
-implement the q-resolved `providers.Coulomb` auxiliary-matrix protocol and are
-not yet adapters for `build_hybrid_coulomb` or `mbpt.hf`.
-
-FINUFFT is a recommended optional dependency for a later independent Fourier
-translation/comparison path:
-
-```sh
-pip install -e ".[nufft]"
-```
-
-The continuous-source design follows the separation used by Flatiron's
-[`dmk`](https://github.com/flatironinstitute/dmk): tensor-product box
-densities and Gaussian transforms remain distinct from point-source NUFFT
-machinery. The cubic-periodic reference follows the Ewald normalization and
-independent-reference strategy in
-[`PeriodicDMK`](https://github.com/xuanzhaogao/PeriodicDMK); general lattice
-cells and a FINUFFT reciprocal evaluator remain future work.
+Install `pymuffintin[nufft]` for the fast periodic path. These are
+density-to-potential kernels, not implementations of `providers.Coulomb`.
+The continuous-source design follows
+[`dmk`](https://github.com/flatironinstitute/dmk) and the Ewald normalization
+follows [`PeriodicDMK`](https://github.com/xuanzhaogao/PeriodicDMK).
 
 ## MTO interpolation laboratory
 

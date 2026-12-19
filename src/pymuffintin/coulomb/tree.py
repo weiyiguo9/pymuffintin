@@ -11,35 +11,6 @@ from pymuffintin.contracts import require_array
 FloatArray = NDArray[np.float64]
 
 
-@dataclass(frozen=True)
-class LeafBox:
-    """Axis-aligned cubic leaf of an adaptive dyadic tree."""
-
-    center: FloatArray
-    width: float
-
-    def __post_init__(self) -> None:
-        center = require_array("center", self.center, np.float64, (3,))
-        if not np.all(np.isfinite(center)):
-            raise ValueError("center must contain finite values")
-        if type(self.width) is not float or not np.isfinite(self.width) or self.width <= 0.0:
-            raise ValueError("width must be a positive finite float")
-
-    @property
-    def lower(self) -> FloatArray:
-        return self.center - 0.5 * self.width
-
-    @property
-    def upper(self) -> FloatArray:
-        return self.center + 0.5 * self.width
-
-    def distance_to(self, point: FloatArray) -> float:
-        """Return the shortest Euclidean distance from ``point`` to the box."""
-        point = require_array("point", point, np.float64, (3,))
-        displacement = np.maximum(np.maximum(self.lower - point, point - self.upper), 0.0)
-        return float(np.linalg.norm(displacement))
-
-
 # Two 10-bit lookups per coordinate leave room for the root's exclusive
 # endpoint in a signed 64-bit Morton interval. Child order is 4*x + 2*y + z.
 _MAX_LEVEL = 20
@@ -102,17 +73,22 @@ class TreeLevel:
 class AdaptiveTree:
     """Complete cubic octree with face, edge and corner 2:1 balance.
 
-    Input rows are (level, integer xyz at that level). All leaf arrays are
+    The origin is the lower corner; lattice vectors are rows. Input rows
+    are (level, integer xyz at that level). All leaf arrays are
     stored in Morton order, including the physical centers and widths.
     Periodic trees also enforce balance across the root's opposite sides.
     """
 
-    root: LeafBox
+    origin: FloatArray
+    lattice: FloatArray
     levels: IntArray
     indices: IntArray
     periodic: PeriodicAxes = OPEN
+    width: float = field(init=False)
+    _axes: FloatArray = field(init=False, repr=False)
     morton: IntArray = field(init=False)
     widths: FloatArray = field(init=False)
+    local_centers: FloatArray = field(init=False)
     centers: FloatArray = field(init=False)
     layers: tuple[TreeLevel, ...] = field(init=False)
     siblings: IntArray = field(init=False)
@@ -120,8 +96,21 @@ class AdaptiveTree:
     _coarse: IntArray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, LeafBox):
-            raise TypeError("root must be a LeafBox")
+        origin = require_array("origin", self.origin, np.float64, (3,)).copy()
+        lattice = require_array("lattice", self.lattice, np.float64, (3, 3)).copy()
+        if not np.all(np.isfinite(origin)):
+            raise ValueError("origin must contain finite values")
+        width = float(np.linalg.norm(lattice[0]))
+        if not 0 < width < np.inf or not np.allclose(
+            lattice @ lattice.T / width**2, np.eye(3), atol=1e-13, rtol=0
+        ):
+            raise ValueError("the Coulomb tree requires a cubic lattice")
+        origin.setflags(write=False)
+        lattice.setflags(write=False)
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "lattice", lattice)
+        object.__setattr__(self, "width", width)
+        object.__setattr__(self, "_axes", lattice / width)
         if not (
             isinstance(self.periodic, tuple)
             and len(self.periodic) == 3
@@ -152,14 +141,15 @@ class AdaptiveTree:
             raise ValueError("leaves must form a complete partition of root")
 
         levels, indices = levels[order], indices[order]
-        widths = self.root.width / (1 << levels)
-        centers = self.root.lower + (indices + 0.5) * widths[:, None]
+        widths = width / (1 << levels)
+        local_centers = (indices + 0.5) * widths[:, None]
         for name, array in (
             ("levels", levels),
             ("indices", indices),
             ("morton", starts),
             ("widths", widths),
-            ("centers", centers),
+            ("local_centers", local_centers),
+            ("centers", self.cartesian(local_centers)),
         ):
             array.setflags(write=False)
             object.__setattr__(self, name, array)
@@ -185,11 +175,13 @@ class AdaptiveTree:
         object.__setattr__(self, "_coarse", coarse)
 
     @classmethod
-    def uniform(cls, root: LeafBox, level: int, *, periodic: PeriodicAxes = OPEN) -> AdaptiveTree:
+    def uniform(
+        cls, origin: FloatArray, lattice: FloatArray, level: int, *, periodic: PeriodicAxes = OPEN
+    ) -> AdaptiveTree:
         if type(level) is not int or not 0 <= level <= _MAX_LEVEL:
             raise ValueError(f"level must be an integer in [0, {_MAX_LEVEL}]")
         indices = np.indices((1 << level,) * 3).reshape(3, -1).T
-        return cls(root, np.full(len(indices), level), indices, periodic)
+        return cls(origin, lattice, np.full(len(indices), level), indices, periodic)
 
     @property
     def max_level(self) -> int:
@@ -221,15 +213,30 @@ class AdaptiveTree:
             coarse.append(neighbors[touches])
         return np.concatenate(fine), np.concatenate(coarse)
 
+    def require_boundary(self, expected: PeriodicAxes) -> None:
+        if self.periodic != expected:
+            raise ValueError(f"this Coulomb solver requires periodic={expected}")
+
+    def cartesian(self, local: FloatArray) -> FloatArray:
+        """Convert physical coordinates along lattice axes to Cartesian points."""
+        return self.origin + local @ self._axes
+
+    def local_coordinates(self, points: FloatArray) -> FloatArray:
+        """Change frame and wrap periodic axes, retaining exterior open targets."""
+        points = require_array("points", points, np.float64, (None, 3))
+        local = (points - self.origin) @ self._axes.T
+        np.remainder(local, self.width, out=local, where=self.periodic)
+        return local
+
     def locate(self, points: FloatArray) -> IntArray:
         """Return leaf ids; split planes belong to the upper cell."""
-        points = require_array("points", points, np.float64, (None, 3))
-        unit = (points - self.root.lower) / self.root.width
-        np.remainder(unit, 1.0, out=unit, where=self.periodic)
-        if np.any((unit < 0.0) | (unit > 1.0)):
+        return self._local_ids(self.local_coordinates(points))
+
+    def _local_ids(self, local: FloatArray) -> IntArray:
+        if np.any((local < 0.0) | (local > self.width)):
             raise ValueError("point lies outside root")
         side = 1 << self.max_level
-        cells = np.minimum((unit * side).astype(np.int64), side - 1)
+        cells = np.minimum((local * (side / self.width)).astype(np.int64), side - 1)
         starts = _morton(cells) << (3 * (_MAX_LEVEL - self.max_level))
         return np.searchsorted(self.morton, starts, side="right") - 1
 
@@ -249,7 +256,8 @@ class AdaptiveTree:
             split[needed] = True
         children = 2 * self.indices[split, None, :] + _OCTANTS
         return AdaptiveTree(
-            self.root,
+            self.origin,
+            self.lattice,
             np.concatenate((self.levels[~split], np.repeat(self.levels[split] + 1, 8))),
             np.concatenate((self.indices[~split], children.reshape(-1, 3))),
             self.periodic,
@@ -272,26 +280,31 @@ class AdaptiveTree:
         if not parents.size:
             return self
         return AdaptiveTree(
-            self.root,
+            self.origin,
+            self.lattice,
             np.concatenate((self.levels[~merge], self.levels[parents] - 1)),
             np.concatenate((self.indices[~merge], self.indices[parents] >> 1)),
             self.periodic,
         )
 
-    def union(self, other: AdaptiveTree) -> AdaptiveTree:
-        """Return the common refinement, without any extra balance splits."""
+    def require_same_cell(self, other: AdaptiveTree) -> None:
         if (
             self.periodic != other.periodic
-            or self.root.width != other.root.width
-            or not np.array_equal(self.root.center, other.root.center)
+            or not np.array_equal(self.origin, other.origin)
+            or not np.array_equal(self.lattice, other.lattice)
         ):
-            raise ValueError("union requires the same root and boundary conditions")
+            raise ValueError("trees must have the same cell and boundary conditions")
+
+    def union(self, other: AdaptiveTree) -> AdaptiveTree:
+        """Return the common refinement, without any extra balance splits."""
+        self.require_same_cell(other)
         starts = np.union1d(self.morton, other.morton)
         left = np.searchsorted(self.morton, starts, side="right") - 1
         right = np.searchsorted(other.morton, starts, side="right") - 1
         use_left = self.levels[left] >= other.levels[right]
         return AdaptiveTree(
-            self.root,
+            self.origin,
+            self.lattice,
             np.maximum(self.levels[left], other.levels[right]),
             np.where(use_left[:, None], self.indices[left], other.indices[right]),
             self.periodic,

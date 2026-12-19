@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from pymuffintin.coulomb import FastPeriodicDmk, LeafBox, LeafDensity, PeriodicDmk
+from pymuffintin.coulomb import AdaptiveTree, FastPeriodicDmk, LeafDensity, PeriodicDmk
 
 
 def main() -> None:
@@ -17,24 +17,20 @@ def main() -> None:
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     with np.load(args.input) as source:
-        root = LeafBox(
-            center=np.asarray(source["root_center"], dtype=np.float64),
-            width=float(source["root_width"]),
+        coefficient_basis = str(source["coefficient_basis"])
+        if coefficient_basis != "first_kind_chebyshev":
+            raise ValueError("periodic DMK input must use first-kind Chebyshev coefficients")
+        tree = AdaptiveTree.uniform(
+            origin=np.asarray(source["tree_origin"], dtype=np.float64),
+            lattice=np.asarray(source["tree_lattice"], dtype=np.float64),
+            level=int(source["tree_level"]),
+            periodic=(True, True, True),
         )
-        leaf_width = float(source["leaf_width"])
-        densities = tuple(
-            LeafDensity(
-                LeafBox(center=np.asarray(center, dtype=np.float64), width=leaf_width),
-                np.asarray(coefficients),
-            )
-            for center, coefficients in zip(
-                source["leaf_centers"], source["leaf_coefficients"], strict=True
-            )
-        )
+        density = LeafDensity(tree, np.asarray(source["density_chebyshev_coefficients"]))
+        pre_removed_mean = np.asarray(source["pre_removed_mean"]).copy()
         targets = np.asarray(source["targets"], dtype=np.float64)
         settings = dict(
-            root=root,
-            densities=densities,
+            density=density,
             tolerance=float(source["tolerance"]),
             source_quadrature_order=int(source["source_quadrature_order"]),
             local_quadrature_order=int(source["local_quadrature_order"]),
@@ -42,11 +38,12 @@ def main() -> None:
         fast, work = FastPeriodicDmk(
             **settings,
             gaussian_order=int(source["gaussian_order"]),
-            interpolation_order=int(source["interpolation_order"]),
         ).apply_with_work(targets)
         dense = PeriodicDmk(**settings).apply(targets)
     np.savez(
         args.output,
+        coefficient_basis=np.asarray(coefficient_basis),
+        pre_removed_mean=pre_removed_mean,
         fast_potential=fast,
         dense_potential=dense,
         fast_work_total=np.asarray(work.total),

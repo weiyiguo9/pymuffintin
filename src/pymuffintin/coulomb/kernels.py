@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import erf, erfc, inf, log, pi, sqrt
+from math import ceil, inf, log, log10, pi, sqrt
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
+from scipy.special import erf, erfc
+
+
+def _tail_kernel(scale: float, radii: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Complementary kernel, retaining the singularity at the origin."""
+    return np.divide(erfc(scale * radii), radii, out=np.full_like(radii, inf), where=radii != 0)
 
 
 @dataclass(frozen=True)
@@ -34,11 +40,9 @@ class GaussianBand:
 class CoulombKernelSplit:
     """Dyadic Gaussian-band split of ``1/r`` for a 3D multilevel hierarchy.
 
-    The root inverse width is ``t_0 = 1 / root_width``.  The coarse band is
-    ``[0, t_0]`` and correction level ``ell`` covers
-    ``[t_ell, t_(ell + 1)]`` for ``ell = 0, ..., max_level``.  Consequently
-    the complementary local kernel starts at twice the finest leaf inverse
-    width.
+    With s = sqrt(-log(tolerance)), a correction on a cell of width h
+    covers [s/(4h), s/(2h)]. This keeps the Gaussian interpolation cost
+    independent of the level. Its cutoff is 4h and the leaf tail's is 2h.
     """
 
     root_width: float
@@ -64,13 +68,14 @@ class CoulombKernelSplit:
         if self.gaussian_order < 1:
             raise ValueError("gaussian_order must be positive")
 
-        root_scale = 1.0 / self.root_width
-        coarse = self._make_band(0.0, root_scale, inf)
+        root_scale = sqrt(-log(self.tolerance)) / (4 * self.root_width)
+        coarse = _make_gaussian_band(0.0, root_scale, inf, self.gaussian_order)
         corrections = tuple(
-            self._make_band(
+            _make_gaussian_band(
                 root_scale * 2.0**level,
                 root_scale * 2.0 ** (level + 1),
-                sqrt(-log(self.tolerance)) / (root_scale * 2.0**level),
+                4 * self.root_width / 2**level,
+                self.gaussian_order,
             )
             for level in range(self.max_level + 1)
         )
@@ -82,8 +87,12 @@ class CoulombKernelSplit:
         object.__setattr__(
             self,
             "local_cutoff_radius",
-            sqrt(-log(self.tolerance)) / terminal_scale,
+            2 * self.root_width / 2**self.max_level,
         )
+
+    def proxy_order(self, leaf_order: int) -> int:
+        """Two nodes per decimal digit for the soft bands (16 at 1e-8, 20 at 1e-10)."""
+        return max(leaf_order, 2 * ceil(-log10(self.tolerance)))
 
     @property
     def bands(self) -> tuple[GaussianBand, ...]:
@@ -99,33 +108,19 @@ class CoulombKernelSplit:
         radii = np.asarray(distances, dtype=np.float64)
         if np.any(radii < 0.0):
             raise ValueError("distances must be non-negative")
-        result = np.empty_like(radii)
-        zero = radii == 0.0
-        result[zero] = inf
-        nonzero = ~zero
-        scaled = self.terminal_scale * radii[nonzero]
-        result[nonzero] = np.fromiter(
-            (erfc(float(value)) for value in scaled.flat),
-            dtype=np.float64,
-            count=scaled.size,
-        ).reshape(scaled.shape) / radii[nonzero]
-        return result
+        return _tail_kernel(self.terminal_scale, radii)
 
     def coarse_kernel(self, distances: ArrayLike) -> NDArray[np.float64]:
-        """Evaluate the exact coarse kernel ``erf(r/root_width) / r``."""
+        """Evaluate the exact coarse kernel ``erf(t_0 r) / r``."""
         radii = np.asarray(distances, dtype=np.float64)
         if np.any(radii < 0.0):
             raise ValueError("distances must be non-negative")
         result = np.empty_like(radii)
         zero = radii == 0.0
-        root_scale = 1.0 / self.root_width
+        root_scale = self.coarse_band.upper
         result[zero] = 2.0 * root_scale / sqrt(pi)
         scaled = root_scale * radii[~zero]
-        result[~zero] = np.fromiter(
-            (erf(float(value)) for value in scaled.flat),
-            dtype=np.float64,
-            count=scaled.size,
-        ).reshape(scaled.shape) / radii[~zero]
+        result[~zero] = erf(scaled) / radii[~zero]
         return result
 
     def reconstruct(self, r: ArrayLike) -> NDArray[np.float64]:
@@ -139,13 +134,13 @@ class CoulombKernelSplit:
         )
         return self.coarse_kernel(radii) + corrections + self.local_kernel(radii)
 
-    def _make_band(self, lower: float, upper: float, cutoff_radius: float) -> GaussianBand:
-        abscissae, quadrature_weights = np.polynomial.legendre.leggauss(self.gaussian_order)
-        half_width = 0.5 * (upper - lower)
-        midpoint = 0.5 * (upper + lower)
-        nodes = np.asarray(midpoint + half_width * abscissae, dtype=np.float64)
-        weights = np.asarray(
-            (2.0 / sqrt(pi)) * half_width * quadrature_weights,
-            dtype=np.float64,
-        )
-        return GaussianBand(lower, upper, nodes, weights, cutoff_radius)
+
+def _make_gaussian_band(
+    lower: float, upper: float, cutoff_radius: float, order: int
+) -> GaussianBand:
+    abscissae, quadrature_weights = np.polynomial.legendre.leggauss(order)
+    half_width = 0.5 * (upper - lower)
+    midpoint = 0.5 * (upper + lower)
+    nodes = midpoint + half_width * abscissae
+    weights = (2.0 / sqrt(pi)) * half_width * quadrature_weights
+    return GaussianBand(lower, upper, nodes, weights, cutoff_radius)

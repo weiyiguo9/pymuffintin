@@ -1,33 +1,19 @@
-"""Hierarchical free-space DMK for continuous dyadic leaf densities.
-
-The smooth Gaussian bands are evaluated with fixed-order tensor-product
-equivalent sources and local interpolation.  Source data move upward through a
-hash-indexed dyadic hierarchy, while target locals move downward through a
-uniform (and possibly out-of-root) target path.  Only the complementary local
-kernel is integrated against individual leaves.
-"""
+"""Array-based free-space DMK over the source tree and target cell paths."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from math import ceil
-from typing import TypeAlias
+from functools import partial
+from math import log, sqrt
 
 import numpy as np
-from numpy.typing import NDArray
 
-from pymuffintin.contracts import require_array
 from pymuffintin.tensor import contract
 
-from .density import DensityArray, LeafDensity, _density_partition, _legendre_basis, _quadrature_rule
+from .density import DensityArray, LeafDensity, _dct_scale, _gram, _nodes
 from .dmk import _local_remainder_integral
-from .kernels import CoulombKernelSplit, GaussianBand
-from .tree import OPEN, AdaptiveTree, LeafBox
-
-
-FloatArray = NDArray[np.float64]
-EquivalentArray: TypeAlias = NDArray[np.float64] | NDArray[np.complex128]
-CellIndex: TypeAlias = tuple[int, int, int]
+from .kernels import CoulombKernelSplit, GaussianBand, _tail_kernel
+from .tree import OPEN, AdaptiveTree, FloatArray, IntArray
 
 
 @dataclass(frozen=True)
@@ -61,435 +47,235 @@ class FastDmkWork:
 
 @dataclass(frozen=True)
 class FastDmk:
-    """Apply ``1/r`` without a far-field leaf-by-target traversal.
+    """Free-space application, including targets outside the source cell."""
 
-    The density boxes must be a complete, mildly 2:1-balanced dyadic
-    partition of ``root``.  ``interpolation_order`` controls the fixed-rank
-    equivalent-source and local representations; the two quadrature orders
-    retain the contracts of :class:`ContinuousDmk`.
-    """
-
-    root: LeafBox
-    densities: tuple[LeafDensity, ...]
+    density: LeafDensity
     tolerance: float = 1.0e-10
     gaussian_order: int = 16
-    source_quadrature_order: int = 16
     local_quadrature_order: int = 10
-    interpolation_order: int = 8
-    tree: AdaptiveTree = field(init=False)
     kernel_split: CoulombKernelSplit = field(init=False)
 
     def __post_init__(self) -> None:
-        tree, densities = _density_partition(self.root, self.densities, periodic=OPEN)
-        object.__setattr__(self, "tree", tree)
-        object.__setattr__(self, "densities", densities)
-        if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
-            raise ValueError("tolerance must lie strictly between zero and one")
-        for name, value in (
-            ("gaussian_order", self.gaussian_order),
-            ("source_quadrature_order", self.source_quadrature_order),
-            ("local_quadrature_order", self.local_quadrature_order),
-            ("interpolation_order", self.interpolation_order),
+        tree = self.density.tree
+        tree.require_boundary(OPEN)
+        if (
+            type(self.local_quadrature_order) is not int
+            or self.local_quadrature_order < self.density.order
         ):
-            if type(value) is not int or value <= 0:
-                raise ValueError(f"{name} must be a positive int")
-
-        polynomial_order = max(max(density.coefficients.shape) for density in self.densities)
-        if self.source_quadrature_order < polynomial_order:
-            raise ValueError("source_quadrature_order must cover every Legendre coefficient")
-        if self.local_quadrature_order < polynomial_order:
-            raise ValueError("local_quadrature_order must cover every Legendre coefficient")
-        if self.interpolation_order < polynomial_order:
-            raise ValueError("interpolation_order must cover every Legendre coefficient")
-
-        object.__setattr__(
-            self,
-            "kernel_split",
-            CoulombKernelSplit(
-                root_width=self.root.width,
-                max_level=tree.max_level,
-                tolerance=self.tolerance,
-                gaussian_order=self.gaussian_order,
-            ),
+            raise ValueError("local_quadrature_order must cover the leaf polynomial order")
+        split = CoulombKernelSplit(
+            tree.width, tree.max_level, self.tolerance, self.gaussian_order
         )
+        object.__setattr__(self, "kernel_split", split)
 
     def apply(self, targets: FloatArray) -> DensityArray:
-        """Return the free-space Coulomb potential at batched ``targets``."""
+        """Return the free-space Coulomb potential at Cartesian targets."""
         potential, _ = self.apply_with_work(targets)
         return potential
 
     def apply_with_work(self, targets: FloatArray) -> tuple[DensityArray, FastDmkWork]:
-        """Return the potential and deterministic immutable logical work counts."""
-        targets = require_array("targets", targets, np.float64, (None, 3))
-        dtype = np.dtype(
-            np.result_type(*(density.coefficients.dtype for density in self.densities))
+        split = self.kernel_split
+        return _real_space(
+            self.density, self.density.tree.local_coordinates(targets),
+            split.correction_bands, split.coarse_band, split.proxy_order(self.density.order),
+            self.local_quadrature_order, self.tolerance,
         )
-        if targets.shape[0] == 0:
-            work = FastDmkWork(len(self.densities), 0, 0, 0, 0, 0)
-            return np.zeros(0, dtype=dtype), work
-
-        interpolation_nodes, _ = _quadrature_rule(self.interpolation_order)
-        sources, upward_count = self._source_hierarchy(interpolation_nodes, dtype)
-        target_cells = tuple(
-            _group_targets(targets, self.root, level) for level in range(self.tree.max_level + 1)
-        )
-
-        locals_by_cell: dict[CellIndex, EquivalentArray] = {}
-        same_level_count = 0
-        downward_count = 0
-        child_interpolation = _child_interpolation_matrices(interpolation_nodes)
-
-        for level in range(self.tree.max_level + 1):
-            next_locals: dict[CellIndex, EquivalentArray] = {}
-            if level > 0:
-                for cell in sorted(target_cells[level]):
-                    parent = tuple(index // 2 for index in cell)
-                    bits = tuple(index - 2 * parent_axis for index, parent_axis in zip(cell, parent))
-                    parent_local = locals_by_cell[parent]
-                    matrices = tuple(child_interpolation[bit] for bit in bits)
-                    next_locals[cell] = np.asarray(
-                        contract(
-                            "ia,jb,kc,abc->ijk",
-                            matrices[0],
-                            matrices[1],
-                            matrices[2],
-                            parent_local,
-                        ),
-                        dtype=dtype,
-                    )
-                    downward_count += 1
-            else:
-                shape = (self.interpolation_order,) * 3
-                next_locals = {
-                    cell: np.zeros(shape, dtype=dtype) for cell in sorted(target_cells[0])
-                }
-
-            bands = (
-                (self.kernel_split.coarse_band, self.kernel_split.correction_bands[0])
-                if level == 0
-                else (self.kernel_split.correction_bands[level],)
-            )
-            for band in bands:
-                translated, interaction_count = _translate_band(
-                    level=level,
-                    root=self.root,
-                    band=band,
-                    interpolation_nodes=interpolation_nodes,
-                    sources=sources[level],
-                    target_cells=tuple(sorted(target_cells[level])),
-                    dtype=dtype,
-                )
-                same_level_count += interaction_count
-                for cell, values in translated.items():
-                    next_locals[cell] += values
-            locals_by_cell = next_locals
-
-        potential = _evaluate_target_locals(
-            targets,
-            self.root,
-            self.tree.max_level,
-            interpolation_nodes,
-            target_cells[self.tree.max_level],
-            locals_by_cell,
-            dtype,
-        )
-        local_count = self._add_local_remainders(potential, targets, target_cells)
-        work = FastDmkWork(
-            leaf_source_transforms=len(self.densities),
-            upward_translations=upward_count,
-            same_level_translations=same_level_count,
-            downward_interpolations=downward_count,
-            target_interpolations=targets.shape[0],
-            local_remainder_evaluations=local_count,
-        )
-        return potential, work
-
-    def _source_hierarchy(
-        self,
-        interpolation_nodes: FloatArray,
-        dtype: np.dtype[np.float64] | np.dtype[np.complex128],
-    ) -> tuple[tuple[dict[CellIndex, EquivalentArray], ...], int]:
-        return _build_source_hierarchy(
-            self.densities,
-            self.tree,
-            interpolation_nodes,
-            self.source_quadrature_order,
-            dtype,
-        )
-
-    def _add_local_remainders(
-        self,
-        potential: EquivalentArray,
-        targets: FloatArray,
-        target_cells: tuple[dict[CellIndex, tuple[int, ...]], ...],
-    ) -> int:
-        count = 0
-        split_by_level = tuple(
-            CoulombKernelSplit(
-                root_width=self.root.width,
-                max_level=level,
-                tolerance=self.tolerance,
-                gaussian_order=self.gaussian_order,
-            )
-            for level in range(self.tree.max_level + 1)
-        )
-        for density, level, (x, y, z) in zip(
-            self.densities, self.tree.levels, self.tree.indices, strict=True
-        ):
-            split = split_by_level[level]
-            width = self.root.width / 2**level
-            radius = int(ceil(split.local_cutoff_radius / width)) + 1
-            groups = target_cells[level]
-            candidate_indices: list[int] = []
-            for dx in range(-radius, radius + 1):
-                for dy in range(-radius, radius + 1):
-                    for dz in range(-radius, radius + 1):
-                        candidate_indices.extend(groups.get((x + dx, y + dy, z + dz), ()))
-            for target_index in sorted(candidate_indices):
-                target = targets[target_index]
-                if density.box.distance_to(target) > split.local_cutoff_radius:
-                    continue
-                potential[target_index] += _local_remainder_integral(
-                    density,
-                    target,
-                    split.local_kernel,
-                    self.local_quadrature_order,
-                )
-                count += 1
-        return count
 
 
 def _lagrange_matrix(nodes: FloatArray, points: FloatArray) -> FloatArray:
-    weights = np.ones(nodes.size, dtype=np.float64)
-    for index in range(nodes.size):
-        weights[index] = 1.0 / np.prod(nodes[index] - np.delete(nodes, index))
-    differences = points[:, None] - nodes[None, :]
-    matrix = np.empty_like(differences)
-    exact = differences == 0.0
-    for point_index in range(points.size):
-        matches = np.flatnonzero(exact[point_index])
-        if matches.size:
-            matrix[point_index] = 0.0
-            matrix[point_index, matches[0]] = 1.0
-        else:
-            values = weights / differences[point_index]
-            matrix[point_index] = values / np.sum(values)
-    return matrix
+    """Barycentric cardinal functions of ascending first-kind nodes."""
+    weights = (-1.0) ** np.arange(nodes.size) * np.sqrt(1.0 - nodes**2)
+    delta = points[..., None] - nodes
+    hits = delta == 0.0
+    values = weights / np.where(hits, 1.0, delta)
+    values = np.where(hits.any(axis=-1, keepdims=True), hits, values)
+    return values / values.sum(axis=-1, keepdims=True)
 
 
-def _leaf_source_transform(
-    density: LeafDensity,
-    interpolation_nodes: FloatArray,
-    quadrature_order: int,
-    dtype: np.dtype[np.float64] | np.dtype[np.complex128],
-) -> EquivalentArray:
-    quadrature_nodes, quadrature_weights = _quadrature_rule(quadrature_order)
-    lagrange = _lagrange_matrix(interpolation_nodes, quadrature_nodes)
-    half_width = 0.5 * density.box.width
-    matrices = []
-    for degree_count in density.coefficients.shape:
-        basis = _legendre_basis(quadrature_order, degree_count)
-        matrices.append(
-            half_width * (lagrange.T @ (quadrature_weights[:, None] * basis))
-        )
-    return np.asarray(
-        contract(
-            "ia,jb,kc,abc->ijk",
-            matrices[0],
-            matrices[1],
-            matrices[2],
-            density.coefficients,
-        ),
-        dtype=dtype,
-    )
-
-
-def _build_source_hierarchy(
-    densities: tuple[LeafDensity, ...],
-    tree: AdaptiveTree,
-    interpolation_nodes: FloatArray,
-    quadrature_order: int,
-    dtype: np.dtype[np.float64] | np.dtype[np.complex128],
-) -> tuple[tuple[dict[CellIndex, EquivalentArray], ...], int]:
-    levels: list[dict[CellIndex, EquivalentArray]] = [
-        {} for _ in tree.layers
-    ]
-    for density, level, (x, y, z) in zip(densities, tree.levels, tree.indices, strict=True):
-        levels[level][(x, y, z)] = _leaf_source_transform(
-            density,
-            interpolation_nodes,
-            quadrature_order,
-            dtype,
-        )
-
-    transfer = _child_source_transfer_matrices(interpolation_nodes)
-    upward_count = 0
-    for level in range(tree.max_level, 0, -1):
-        for child in sorted(levels[level]):
-            parent = tuple(index // 2 for index in child)
-            bits = tuple(index - 2 * parent_axis for index, parent_axis in zip(child, parent))
-            matrices = tuple(transfer[bit] for bit in bits)
-            contribution = contract(
-                "ia,jb,kc,abc->ijk",
-                matrices[0],
-                matrices[1],
-                matrices[2],
-                levels[level][child],
+def _source_hierarchy(
+    density: LeafDensity, nodes: FloatArray, transfer: FloatArray
+) -> list[DensityArray]:
+    """Integrate cardinal functions exactly and sum contiguous child blocks."""
+    tree = density.tree
+    q = nodes.size
+    basis = np.polynomial.chebyshev.chebvander(nodes, q - 1)
+    # T_k(-cos(theta)) already includes the odd-mode sign of the DCT-II.
+    moments = (basis * (np.abs(_dct_scale(q)) / q)) @ _gram(q, density.order)
+    upward = transfer.reshape(2 * q, q).T
+    levels = []
+    for layer in reversed(tree.layers):
+        values = np.empty((len(layer.indices), q, q, q), dtype=density.coefficients.dtype)
+        leaf = layer.leaf_ids >= 0
+        ids = layer.leaf_ids[leaf]
+        if ids.size:
+            equivalents = contract(
+                "ia,jb,kc,nabc->nijk", moments, moments, moments, density.coefficients[ids]
             )
-            if parent in levels[level - 1]:
-                levels[level - 1][parent] += contribution
-            else:
-                levels[level - 1][parent] = np.asarray(contribution, dtype=dtype)
-            upward_count += 1
-    return tuple(levels), upward_count
-
-
-def _child_source_transfer_matrices(nodes: FloatArray) -> tuple[FloatArray, FloatArray]:
-    child_points = (-0.5 + 0.5 * nodes, 0.5 + 0.5 * nodes)
-    return tuple(_lagrange_matrix(nodes, points).T for points in child_points)  # type: ignore[return-value]
-
-
-def _child_interpolation_matrices(nodes: FloatArray) -> tuple[FloatArray, FloatArray]:
-    child_points = (-0.5 + 0.5 * nodes, 0.5 + 0.5 * nodes)
-    return tuple(_lagrange_matrix(nodes, points) for points in child_points)  # type: ignore[return-value]
-
-
-def _group_targets(
-    targets: FloatArray,
-    root: LeafBox,
-    level: int,
-) -> dict[CellIndex, tuple[int, ...]]:
-    width = root.width / 2**level
-    scaled = (targets - root.lower[None, :]) / width
-    indices = np.floor(scaled).astype(np.int64)
-    groups: dict[CellIndex, list[int]] = {}
-    for target_index, raw_index in enumerate(indices):
-        cell = tuple(int(value) for value in raw_index)
-        groups.setdefault(cell, []).append(target_index)
-    return {cell: tuple(items) for cell, items in groups.items()}
-
-
-def _cell_center(root: LeafBox, level: int, cell: CellIndex) -> FloatArray:
-    width = root.width / 2**level
-    return root.lower + width * (np.asarray(cell, dtype=np.float64) + 0.5)
+            values[leaf] = (0.5 * tree.widths[ids, None, None, None]) ** 3 * equivalents
+        if levels:
+            # Interleave each child bit with its corresponding nodal index.
+            children = levels[-1].reshape(-1, 2, 2, 2, q, q, q)
+            cube = children.transpose(0, 1, 4, 2, 5, 3, 6).reshape(-1, 2 * q, 2 * q, 2 * q)
+            values[~leaf] = contract("ia,jb,kc,nabc->nijk", upward, upward, upward, cube)
+        levels.append(values)
+    return levels[::-1]
 
 
 def _translate_band(
-    *,
+    sources: DensityArray,
+    cells: IntArray,
+    targets: IntArray,
+    tree: AdaptiveTree,
     level: int,
-    root: LeafBox,
     band: GaussianBand,
-    interpolation_nodes: FloatArray,
-    sources: dict[CellIndex, EquivalentArray],
-    target_cells: tuple[CellIndex, ...],
-    dtype: np.dtype[np.float64] | np.dtype[np.complex128],
-) -> tuple[dict[CellIndex, EquivalentArray], int]:
-    width = root.width / 2**level
-    order = interpolation_nodes.size
-    shape = (order, order, order)
-    translated = {cell: np.zeros(shape, dtype=dtype) for cell in target_cells}
-    interaction_count = 0
-    if np.isinf(band.cutoff_radius):
-        radius: int | None = None
+    nodes: FloatArray,
+) -> tuple[DensityArray, int]:
+    """Sweep x, y, z through mixed source/target cells without a 3D pair list.
+
+    After x the active rows are (target x, source y, source z); after y
+    they are (target x, target y, source z). Discard missing target prefixes
+    before the next sweep. Each image keeps its unwrapped displacement.
+    """
+    side = 1 << level
+    width = tree.width / side
+    q = nodes.size
+    values = sources[:, None]
+    work = 0
+    # The unbounded band starts from one open root, so only displacements
+    # present in the target coordinates need matrices.
+    unbounded = np.isinf(band.cutoff_radius)
+    if unbounded:
+        shifts = np.unique(targets)
     else:
-        radius = int(ceil(band.cutoff_radius / width)) + 1
+        radius = int(band.cutoff_radius / width) + 1
+        shifts = np.arange(-radius, radius + 1)
+    distances = shifts[:, None, None] + 0.5 * (nodes[:, None] - nodes)
+    matrices = np.exp(-np.square(
+        (width * band.nodes[None, :, None, None]) * distances[:, None]
+    ))
+    for axis in range(3):
+        offsets = np.unique(targets[:, axis]) if unbounded else shifts
+        axis_matrices = matrices[np.searchsorted(shifts, offsets)] if unbounded else matrices
+        candidates = np.repeat(cells, offsets.size, axis=0)
+        candidates[:, axis] += np.tile(offsets, len(cells))
+        if tree.periodic[axis]:
+            candidates[:, axis] %= side
 
-    relative_matrices: dict[CellIndex, tuple[tuple[FloatArray, FloatArray, FloatArray], ...]] = {}
-    for target_cell in target_cells:
-        if radius is None:
-            candidates = tuple(sorted(sources))
+        prefixes = np.concatenate((candidates, targets))[:, :axis + 1]
+        unique, inverse = np.unique(prefixes, axis=0, return_inverse=True)
+        target_rows = np.full(len(unique), -1, dtype=np.int64)
+        target_rows[inverse[len(candidates):]] = np.arange(len(targets))
+        destination = target_rows[inverse[:len(candidates)]]
+        active = np.flatnonzero(destination >= 0)
+        if not active.size:
+            return np.zeros((len(targets), q, q, q), dtype=sources.dtype), work
+        if axis < 2:
+            cells, rows = np.unique(candidates[active], axis=0, return_inverse=True)
         else:
-            candidates = tuple(
-                source_cell
-                for dx in range(-radius, radius + 1)
-                for dy in range(-radius, radius + 1)
-                for dz in range(-radius, radius + 1)
-                if (source_cell := (
-                    target_cell[0] + dx,
-                    target_cell[1] + dy,
-                    target_cell[2] + dz,
-                )) in sources
-            )
-        for source_cell in candidates:
-            if not np.isinf(band.cutoff_radius) and _box_distance_cells(
-                target_cell, source_cell, width
-            ) > band.cutoff_radius:
-                continue
-            relative = tuple(
-                target - source for target, source in zip(target_cell, source_cell)
-            )
-            matrices_by_node = relative_matrices.get(relative)
-            if matrices_by_node is None:
-                matrices_by_node = _gaussian_translation_matrices(
-                    width,
-                    relative,
-                    band.nodes,
-                    interpolation_nodes,
-                )
-                relative_matrices[relative] = matrices_by_node
-            source_values = sources[source_cell]
-            for weight, matrices in zip(band.weights, matrices_by_node, strict=True):
-                translated[target_cell] += float(weight) * contract(
-                    "ia,jb,kc,abc->ijk",
-                    matrices[0],
-                    matrices[1],
-                    matrices[2],
-                    source_values,
-                )
-            interaction_count += 1
-    return translated, interaction_count
+            cells, rows = targets, destination[active]
+        work += active.size
+
+        result = np.zeros((len(cells), band.nodes.size, q, q, q), dtype=sources.dtype)
+        inputs = np.moveaxis(values, axis + 2, 2)
+        outputs = np.moveaxis(result, axis + 2, 2)
+        # Bound scratch for gathered tensors; all quadrature nodes stay batched.
+        batch = max(1, (1 << 21) // (q**3 * band.nodes.size))
+        for start in range(0, active.size, batch):
+            block = slice(start, start + batch)
+            src, shift = np.divmod(active[block], offsets.size)
+            data = inputs[src].reshape(len(src), values.shape[1], q, q * q)
+            products = axis_matrices[shift] @ data
+            np.add.at(outputs, rows[block], products.reshape(len(src), -1, q, q, q))
+        values = result
+    return contract("g,ngijk->nijk", band.weights, values), work
 
 
-def _gaussian_translation_matrices(
-    width: float,
-    relative: CellIndex,
-    inverse_lengths: FloatArray,
-    interpolation_nodes: FloatArray,
-) -> tuple[tuple[FloatArray, FloatArray, FloatArray], ...]:
-    matrices: list[tuple[FloatArray, FloatArray, FloatArray]] = []
-    for inverse_length in inverse_lengths:
-        axis_matrices = []
-        for axis in range(3):
-            target_points = width * (relative[axis] + 0.5 * interpolation_nodes)
-            source_points = 0.5 * width * interpolation_nodes
-            axis_matrices.append(
-                np.exp(
-                    -float(inverse_length) ** 2
-                    * np.square(target_points[:, None] - source_points[None, :])
-                )
-            )
-        matrices.append((axis_matrices[0], axis_matrices[1], axis_matrices[2]))
-    return tuple(matrices)
-
-
-def _box_distance_cells(left: CellIndex, right: CellIndex, width: float) -> float:
-    gaps = np.maximum(np.abs(np.subtract(left, right)) - 1, 0)
-    return float(width * np.linalg.norm(gaps))
-
-
-def _evaluate_target_locals(
+def _add_local_remainders(
+    potential: DensityArray,
+    density: LeafDensity,
     targets: FloatArray,
-    root: LeafBox,
-    level: int,
-    interpolation_nodes: FloatArray,
-    groups: dict[CellIndex, tuple[int, ...]],
-    locals_by_cell: dict[CellIndex, EquivalentArray],
-    dtype: np.dtype[np.float64] | np.dtype[np.complex128],
-) -> EquivalentArray:
-    width = root.width / 2**level
-    potential = np.zeros(targets.shape[0], dtype=dtype)
-    for cell in sorted(groups):
-        indices = np.asarray(groups[cell], dtype=np.int64)
-        center = _cell_center(root, level, cell)
-        coordinates = 2.0 * (targets[indices] - center[None, :]) / width
-        matrices = tuple(
-            _lagrange_matrix(interpolation_nodes, coordinates[:, axis]) for axis in range(3)
+    bands: tuple[GaussianBand, ...],
+    order: int,
+    tolerance: float,
+) -> int:
+    """Locate source leaves by level for the point-target cubature."""
+    tree = density.tree
+    count = 0
+    for level, layer in enumerate(tree.layers):
+        if not np.any(layer.leaf_ids >= 0):
+            continue
+        side = 1 << level
+        width = tree.width / side
+        scale = bands[level].upper
+        cutoff = sqrt(-log(tolerance)) / scale
+        radius = int(cutoff / width) + 1
+        offsets = np.indices((2 * radius + 1,) * 3).reshape(3, -1).T - radius
+        cells = np.floor(targets / width).astype(np.int64)[:, None, :] + offsets
+        centers = (cells + 0.5) * width
+        gap = np.maximum(np.abs(targets[:, None, :] - centers) - 0.5 * width, 0)
+        np.remainder(cells, side, out=cells, where=tree.periodic)
+        inside = np.all((cells >= 0) & (cells < side), axis=2)
+        indices, shifts = np.nonzero(inside & (np.linalg.norm(gap, axis=2) <= cutoff))
+        rows = layer.lookup(cells[indices, shifts])
+        ids = np.where(rows >= 0, layer.leaf_ids[rows], -1)
+        kernel = partial(_tail_kernel, scale)
+        for pair in np.flatnonzero(ids >= 0):
+            index = indices[pair]
+            potential[index] += _local_remainder_integral(
+                density.coefficients[ids[pair]], centers[index, shifts[pair]], width,
+                targets[index], kernel, order,
+            )
+            count += 1
+    return count
+
+
+def _real_space(
+    density: LeafDensity,
+    targets: FloatArray,
+    bands: tuple[GaussianBand, ...],
+    coarse: GaussianBand | None,
+    interpolation_order: int,
+    local_quadrature_order: int,
+    tolerance: float,
+) -> tuple[DensityArray, FastDmkWork]:
+    tree = density.tree
+    nleaf = tree.levels.size
+    if not len(targets):
+        return np.empty(0, dtype=density.coefficients.dtype), FastDmkWork(nleaf, 0, 0, 0, 0, 0)
+    nodes = _nodes(interpolation_order)
+    transfer = _lagrange_matrix(nodes, 0.5 * (nodes + np.array([[-1.0], [1.0]])))
+    sources = _source_hierarchy(density, nodes, transfer)
+    upward = sum(len(values) for values in sources[1:])
+    downward = translations = 0
+    for level, layer in enumerate(tree.layers):
+        width = tree.width / (1 << level)
+        grid = np.floor(targets / width).astype(np.int64)
+        cells, target_ids = np.unique(grid, axis=0, return_inverse=True)
+        values, count = _translate_band(
+            sources[level], layer.indices, cells, tree, level, bands[level], nodes
         )
-        potential[indices] = contract(
-            "na,nb,nc,abc->n",
-            matrices[0],
-            matrices[1],
-            matrices[2],
-            locals_by_cell[cell],
-        )
-    return potential
+        translations += count
+        if level > 0:
+            # Sorted unique parents have exactly the previous level's row order.
+            _, parents = np.unique(cells >> 1, axis=0, return_inverse=True)
+            x, y, z = (cells & 1).T
+            values += contract(
+                "nia,njb,nkc,nabc->nijk",
+                transfer[x], transfer[y], transfer[z], parent_values[parents],
+            )
+            downward += len(cells)
+        elif coarse is not None:
+            far, count = _translate_band(sources[0], layer.indices, cells, tree, 0, coarse, nodes)
+            translations += count
+            values += far
+        parent_values = values
+
+    xi = 2 * (targets / width - grid) - 1
+    basis = _lagrange_matrix(nodes, xi)
+    potential = contract(
+        "na,nb,nc,nabc->n", basis[:, 0], basis[:, 1], basis[:, 2], values[target_ids]
+    )
+    local = _add_local_remainders(
+        potential, density, targets, bands, local_quadrature_order, tolerance
+    )
+    return potential, FastDmkWork(nleaf, upward, translations, downward, len(targets), local)

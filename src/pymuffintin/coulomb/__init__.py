@@ -1,11 +1,11 @@
-from .density import LeafDensity
+from .density import LeafDensity, LeafField, leaf_nodes
 from .dmk import ContinuousDmk
 from .fast_dmk import FastDmk, FastDmkWork
 from .fast_periodic_dmk import FastPeriodicDmk, FastPeriodicDmkWork
 from .kernels import CoulombKernelSplit
 from .periodic_dmk import PeriodicDmk
 from .projection import project_density
-from .tree import AdaptiveTree, LeafBox
+from .tree import AdaptiveTree
 
 __all__ = [
     "AdaptiveTree",
@@ -15,8 +15,9 @@ __all__ = [
     "FastDmkWork",
     "FastPeriodicDmk",
     "FastPeriodicDmkWork",
-    "LeafBox",
     "LeafDensity",
+    "LeafField",
     "PeriodicDmk",
+    "leaf_nodes",
     "project_density",
 ]

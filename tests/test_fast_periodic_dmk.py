@@ -4,46 +4,49 @@ import builtins
 import numpy as np
 import pytest
 
-from pymuffintin.coulomb import FastPeriodicDmk, LeafBox, LeafDensity, PeriodicDmk
+from pymuffintin.coulomb import AdaptiveTree, FastPeriodicDmk, LeafDensity, PeriodicDmk
 from pymuffintin.tensor import contract
 
 
-def _linear_density(value: complex | float) -> tuple[LeafBox, tuple[LeafDensity, ...]]:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
+def _unit_periodic_tree() -> AdaptiveTree:
+    return AdaptiveTree.uniform(
+        np.full(3, -0.5, dtype=np.float64),
+        np.eye(3, dtype=np.float64),
+        level=0,
+        periodic=(True, True, True),
+    )
+
+
+def _linear_density(value: complex | float) -> LeafDensity:
+    tree = _unit_periodic_tree()
     dtype = np.complex128 if isinstance(value, complex) else np.float64
-    coefficients = np.zeros((2, 1, 1), dtype=dtype)
-    coefficients[1, 0, 0] = value
-    return root, (LeafDensity(root, coefficients),)
+    coefficients = np.zeros((1, 2, 2, 2), dtype=dtype)
+    coefficients[0, 1, 0, 0] = value
+    return LeafDensity(tree, coefficients)
 
 
-def _checkerboard(level: int) -> tuple[LeafBox, tuple[LeafDensity, ...]]:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    count = 2**level
-    width = 1.0 / count
-    densities = []
-    for index in np.ndindex(count, count, count):
-        center = root.lower + width * (np.asarray(index, dtype=np.float64) + 0.5)
-        sign = -1.0 if sum(index) % 2 else 1.0
-        densities.append(
-            LeafDensity(
-                LeafBox(center=np.asarray(center, dtype=np.float64), width=float(width)),
-                np.array([[[sign]]], dtype=np.float64),
-            )
-        )
-    return root, tuple(densities)
+def _checkerboard(level: int) -> LeafDensity:
+    tree = AdaptiveTree.uniform(
+        np.full(3, -0.5, dtype=np.float64),
+        np.eye(3, dtype=np.float64),
+        level=level,
+        periodic=(True, True, True),
+    )
+    coefficients = (-1.0) ** tree.indices.sum(axis=1)
+    coefficients = coefficients[:, None, None, None]
+    return LeafDensity(tree, coefficients)
 
 
 @pytest.mark.parametrize("value", [1.0, 0.7 - 0.35j])
 def test_fast_periodic_dmk_matches_dense_oracle_and_wraps(value: complex | float) -> None:
-    root, densities = _linear_density(value)
+    density = _linear_density(value)
     settings = dict(
-        root=root,
-        densities=densities,
+        density=density,
         tolerance=1.0e-6,
         source_quadrature_order=24,
         local_quadrature_order=14,
     )
-    fast = FastPeriodicDmk(**settings, gaussian_order=20, interpolation_order=24)
+    fast = FastPeriodicDmk(**settings, gaussian_order=20)
     dense = PeriodicDmk(**settings)
     targets = np.array(
         [
@@ -62,21 +65,19 @@ def test_fast_periodic_dmk_matches_dense_oracle_and_wraps(value: complex | float
 
 
 def test_fast_periodic_reciprocal_nufft_matches_dense_sum() -> None:
-    root, densities = _linear_density(1.0 + 0.2j)
+    density = _linear_density(1.0 + 0.2j)
     solver = FastPeriodicDmk(
-        root=root,
-        densities=densities,
+        density=density,
         tolerance=1.0e-7,
         gaussian_order=12,
         source_quadrature_order=12,
         local_quadrature_order=9,
-        interpolation_order=8,
     )
     targets = np.array(
         [[0.17, -0.21, 0.33], [-1.14, 0.72, 1.48], [0.49, -0.41, -0.29]],
         dtype=np.float64,
     )
-    wrapped = root.lower + np.mod(targets - root.lower, root.width)
+    wrapped = np.mod(targets - density.tree.origin, density.tree.width)
     phase_x = np.exp(1j * wrapped[:, 0, None] * solver.wave_numbers[None, :])
     phase_y = np.exp(1j * wrapped[:, 1, None] * solver.wave_numbers[None, :])
     phase_z = np.exp(1j * wrapped[:, 2, None] * solver.wave_numbers[None, :])
@@ -94,16 +95,29 @@ def test_fast_periodic_reciprocal_nufft_matches_dense_sum() -> None:
 
 
 def test_fast_periodic_dependency_error_and_neutrality(monkeypatch: pytest.MonkeyPatch) -> None:
-    root, densities = _linear_density(1.0)
+    density = _linear_density(1.0)
     solver = FastPeriodicDmk(
-        root=root,
-        densities=densities,
+        density=density,
         tolerance=1.0e-4,
         gaussian_order=8,
         source_quadrature_order=6,
         local_quadrature_order=6,
-        interpolation_order=6,
     )
+    small_density = LeafDensity(
+        density.tree,
+        np.array([[[[-5.0e-5]]]], dtype=np.float64),
+    )
+    small_solver = FastPeriodicDmk(density=small_density, tolerance=1.0e-4)
+    assert small_solver.pre_removal_charge == pytest.approx(-5.0e-5)
+    assert small_solver.density.integral() == pytest.approx(0.0, abs=1.0e-20)
+
+    over_tolerance = LeafDensity(
+        density.tree,
+        np.array([[[[2.0e-4]]]], dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="charge"):
+        FastPeriodicDmk(density=over_tolerance, tolerance=1.0e-4)
+
     original_import = builtins.__import__
 
     def missing_finufft(name: str, *args: object, **kwargs: object) -> object:
@@ -120,35 +134,33 @@ def test_fast_periodic_dependency_error_and_neutrality(monkeypatch: pytest.Monke
     ):
         solver.apply(np.zeros((1, 3), dtype=np.float64))
 
-    charged = LeafDensity(root, np.ones((1, 1, 1), dtype=np.float64))
-    with pytest.raises(ValueError, match="zero total charge"):
-        FastPeriodicDmk(root=root, densities=(charged,))
+    charged = LeafDensity(
+        density.tree,
+        np.ones((1, 1, 1, 1), dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="charge"):
+        FastPeriodicDmk(density=charged)
 
 
 def test_fast_periodic_work_has_fixed_precision_linear_source_scaling() -> None:
-    root_one, densities_one = _checkerboard(1)
-    root_two, densities_two = _checkerboard(2)
+    density_one = _checkerboard(1)
+    density_two = _checkerboard(2)
     settings = dict(
         tolerance=1.0e-4,
         gaussian_order=6,
         source_quadrature_order=6,
         local_quadrature_order=5,
-        interpolation_order=4,
     )
-    targets_one = np.asarray([density.box.center for density in densities_one], dtype=np.float64)
-    targets_two = np.asarray([density.box.center for density in densities_two], dtype=np.float64)
-    _, work_one = FastPeriodicDmk(root=root_one, densities=densities_one, **settings).apply_with_work(
-        targets_one
-    )
-    _, work_two = FastPeriodicDmk(root=root_two, densities=densities_two, **settings).apply_with_work(
-        targets_two
-    )
+    targets_one = np.asarray(density_one.tree.centers, dtype=np.float64)
+    targets_two = np.asarray(density_two.tree.centers, dtype=np.float64)
+    _, work_one = FastPeriodicDmk(density=density_one, **settings).apply_with_work(targets_one)
+    _, work_two = FastPeriodicDmk(density=density_two, **settings).apply_with_work(targets_two)
 
     assert work_one.reciprocal_modes == work_two.reciprocal_modes
-    assert work_one.nufft_targets == len(densities_one)
-    assert work_two.nufft_targets == len(densities_two)
-    assert work_one.reciprocal_source_transforms == len(densities_one)
-    assert work_two.reciprocal_source_transforms == len(densities_two)
+    assert work_one.nufft_targets == density_one.tree.levels.size
+    assert work_two.nufft_targets == density_two.tree.levels.size
+    assert work_one.reciprocal_source_transforms == density_one.tree.levels.size
+    assert work_two.reciprocal_source_transforms == density_two.tree.levels.size
     assert work_two.total / work_one.total <= 10.0
     with pytest.raises(FrozenInstanceError):
         work_two.real_local_pairs = 0  # type: ignore[misc]

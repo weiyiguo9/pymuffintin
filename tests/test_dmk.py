@@ -2,12 +2,21 @@ import numpy as np
 import pytest
 
 from pymuffintin.coulomb import (
+    AdaptiveTree,
     ContinuousDmk,
     CoulombKernelSplit,
-    LeafBox,
     LeafDensity,
     PeriodicDmk,
 )
+
+
+def _unit_tree(*, periodic: bool = False) -> AdaptiveTree:
+    return AdaptiveTree.uniform(
+        np.full(3, -0.5, dtype=np.float64),
+        np.eye(3, dtype=np.float64),
+        level=0,
+        periodic=(periodic, periodic, periodic),
+    )
 
 
 def _constant_cube_potential(target: np.ndarray) -> float:
@@ -48,14 +57,10 @@ def test_coulomb_split_reconstructs_inverse_distance() -> None:
 
 
 def test_continuous_dmk_constant_leaf_matches_direct_cubature() -> None:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    density = LeafDensity(
-        box=root,
-        coefficients=np.ones((1, 1, 1), dtype=np.float64),
-    )
+    tree = _unit_tree()
+    density = LeafDensity(tree, coefficients=np.ones((1, 1, 1, 1), dtype=np.float64))
     solver = ContinuousDmk(
-        root=root,
-        densities=(density,),
+        density=density,
         tolerance=1.0e-10,
         gaussian_order=18,
         source_quadrature_order=18,
@@ -80,44 +85,18 @@ def test_continuous_dmk_constant_leaf_matches_direct_cubature() -> None:
 
 
 def test_adaptive_tree_requires_a_complete_leaf_partition() -> None:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    incomplete = LeafDensity(
-        box=LeafBox(
-            center=np.array([-0.25, -0.25, -0.25], dtype=np.float64),
-            width=0.5,
-        ),
-        coefficients=np.zeros((1, 1, 1), dtype=np.float64),
-    )
-
     with pytest.raises(ValueError, match="complete partition"):
-        ContinuousDmk(root=root, densities=(incomplete,))
+        AdaptiveTree(
+            np.full(3, -0.5), np.eye(3), np.array([1]), np.array([[0, 0, 0]])
+        )
 
 
 def test_continuous_dmk_balanced_multilevel_partition_matches_full_cube() -> None:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    densities = []
-    refined_center = np.array([0.25, 0.25, 0.25], dtype=np.float64)
-    for signs in np.ndindex(2, 2, 2):
-        center = np.array([(-0.25, 0.25)[index] for index in signs], dtype=np.float64)
-        if np.array_equal(center, refined_center):
-            continue
-        densities.append(
-            LeafDensity(
-                LeafBox(center=center, width=0.5),
-                np.ones((1, 1, 1), dtype=np.float64),
-            )
-        )
-    for signs in np.ndindex(2, 2, 2):
-        center = np.array([(0.125, 0.375)[index] for index in signs], dtype=np.float64)
-        densities.append(
-            LeafDensity(
-                LeafBox(center=center, width=0.25),
-                np.ones((1, 1, 1), dtype=np.float64),
-            )
-        )
+    tree = AdaptiveTree.uniform(np.full(3, -0.5), np.eye(3), 1)
+    tree = tree.refine(np.arange(8) == 7, max_level=2)
+    density = LeafDensity(tree, np.ones((tree.levels.size, 1, 1, 1)))
     solver = ContinuousDmk(
-        root=root,
-        densities=tuple(densities),
+        density=density,
         tolerance=1.0e-8,
         gaussian_order=14,
         source_quadrature_order=14,
@@ -131,30 +110,59 @@ def test_continuous_dmk_balanced_multilevel_partition_matches_full_cube() -> Non
     np.testing.assert_allclose(potential, expected, rtol=5.0e-7, atol=2.0e-9)
 
 
-def test_dmk_rejects_underresolved_polynomial_and_nonneutral_periodic_density() -> None:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    linear = np.zeros((2, 1, 1), dtype=np.complex128)
-    linear[1, 0, 0] = 1j
+def test_dmk_rejects_underresolved_polynomial() -> None:
+    tree = _unit_tree()
+    linear = np.zeros((1, 2, 2, 2), dtype=np.complex128)
+    linear[0, 1, 0, 0] = 1j
     with pytest.raises(ValueError, match="source_quadrature_order"):
         ContinuousDmk(
-            root=root,
-            densities=(LeafDensity(root, linear),),
+            density=LeafDensity(tree, linear),
             source_quadrature_order=1,
         )
 
-    net_charge = np.array([[[1.0e-12]]], dtype=np.float64)
-    with pytest.raises(ValueError, match="zero total charge"):
-        PeriodicDmk(root=root, densities=(LeafDensity(root, net_charge),), tolerance=1.0e-8)
+
+def test_periodic_dmk_removes_charge_residual_within_tolerance() -> None:
+    tree = _unit_tree(periodic=True)
+    small_residual = LeafDensity(
+        tree,
+        np.array([[[[-5.0e-9]]]], dtype=np.float64),
+    )
+    solver = PeriodicDmk(density=small_residual, tolerance=1.0e-8)
+
+    assert solver.pre_removal_charge == pytest.approx(-5.0e-9)
+    assert solver.density.integral() == pytest.approx(0.0, abs=1.0e-20)
+
+
+def test_periodic_dmk_rejects_charge_residual_over_tolerance() -> None:
+    tree = _unit_tree(periodic=True)
+    over_tolerance = LeafDensity(
+        tree,
+        np.array([[[[2.0e-8]]]], dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="charge"):
+        PeriodicDmk(density=over_tolerance, tolerance=1.0e-8)
+
+
+def test_periodic_dmk_charge_tolerance_overrides_solver_tolerance() -> None:
+    tree = _unit_tree(periodic=True)
+    residual = LeafDensity(tree, np.array([[[[2.0e-8]]]], dtype=np.float64))
+    solver = PeriodicDmk(
+        density=residual,
+        tolerance=1.0e-8,
+        charge_tolerance=3.0e-8,
+    )
+
+    assert solver.pre_removal_charge == pytest.approx(2.0e-8)
+    assert solver.density.integral() == pytest.approx(0.0, abs=1.0e-20)
 
 
 def test_periodic_dmk_matches_sawtooth_density_fourier_series() -> None:
-    root = LeafBox(center=np.zeros(3, dtype=np.float64), width=1.0)
-    coefficients = np.zeros((2, 1, 1), dtype=np.float64)
-    coefficients[1, 0, 0] = 1.0
-    density = LeafDensity(box=root, coefficients=coefficients)
+    tree = _unit_tree(periodic=True)
+    coefficients = np.zeros((1, 2, 2, 2), dtype=np.float64)
+    coefficients[0, 1, 0, 0] = 1.0
+    density = LeafDensity(tree, coefficients)
     solver = PeriodicDmk(
-        root=root,
-        densities=(density,),
+        density=density,
         tolerance=1.0e-8,
         source_quadrature_order=16,
         local_quadrature_order=10,

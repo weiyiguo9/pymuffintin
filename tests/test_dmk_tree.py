@@ -1,17 +1,18 @@
 import numpy as np
 import pytest
 
-from pymuffintin.coulomb import AdaptiveTree, LeafBox
+from pymuffintin.coulomb import AdaptiveTree, FastDmk, FastPeriodicDmk, LeafDensity
 
 
-ROOT = LeafBox(np.array([0.25, -0.5, 0.75]), 2.0)
+ORIGIN = np.array([-0.75, -1.5, -0.25])
+LATTICE = 2 * np.eye(3)
 
 
 def test_morton_layers_and_sparse_lookup() -> None:
-    tree = AdaptiveTree.uniform(ROOT, 1)
+    tree = AdaptiveTree.uniform(ORIGIN, LATTICE, 1)
     tree = tree.refine(np.isin(np.arange(8), [0, 4]), max_level=2)
     np.testing.assert_array_equal(tree.locate(tree.centers), np.arange(22))
-    np.testing.assert_array_equal(tree.locate(np.stack((ROOT.lower, ROOT.upper))), [0, 21])
+    np.testing.assert_array_equal(tree.locate(np.stack((ORIGIN, ORIGIN + 2))), [0, 21])
     np.testing.assert_array_equal(tree.widths, 2.0 / (1 << tree.levels))
     np.testing.assert_array_equal(tree.layers[1].leaf_ids, [-1, 8, 9, 10, -1, 19, 20, 21])
 
@@ -26,12 +27,12 @@ def test_morton_layers_and_sparse_lookup() -> None:
 
 
 def test_periodic_corner_balance_and_sibling_coarsening() -> None:
-    base = AdaptiveTree.uniform(ROOT, 1, periodic=(True, True, True))
+    base = AdaptiveTree.uniform(ORIGIN, LATTICE, 1, periodic=(True, True, True))
     base = base.refine(np.arange(8) == 0, max_level=3)
     tree = base.refine(np.arange(15) == 0, max_level=3)
     # All seven other octants touch this fine patch across periodic seams.
     np.testing.assert_array_equal(np.bincount(tree.levels), [0, 0, 63, 8])
-    np.testing.assert_array_equal(tree.locate(tree.centers + ROOT.width), np.arange(71))
+    np.testing.assert_array_equal(tree.locate(tree.centers + 2.0), np.arange(71))
     assert tree.refine(tree.levels == 3, max_level=3) is tree
     assert tree.coarsen(tree.levels == 2) is tree
     restored = tree.coarsen(np.ones(71, dtype=bool))
@@ -40,7 +41,7 @@ def test_periodic_corner_balance_and_sibling_coarsening() -> None:
 
 
 def test_balance_and_location_wrap_only_the_periodic_axes() -> None:
-    tree = AdaptiveTree.uniform(ROOT, 1, periodic=(True, True, False))
+    tree = AdaptiveTree.uniform(ORIGIN, LATTICE, 1, periodic=(True, True, False))
     tree = tree.refine(np.arange(8) == 0, max_level=3)
     tree = tree.refine(np.arange(15) == 0, max_level=3)
     # Only the three other bottom octants touch the refined corner.
@@ -51,12 +52,12 @@ def test_balance_and_location_wrap_only_the_periodic_axes() -> None:
 
 
 def test_balance_propagates_across_levels_in_both_directions() -> None:
-    tree = AdaptiveTree.uniform(ROOT, 1)
+    tree = AdaptiveTree.uniform(ORIGIN, LATTICE, 1)
     tree = tree.refine(np.arange(8) == 0, max_level=4)
     tree = tree.refine(np.arange(15) == 0, max_level=4)
     np.testing.assert_array_equal(np.bincount(tree.levels), [0, 7, 7, 8])
     with pytest.raises(ValueError, match="2:1 balance"):
-        AdaptiveTree(ROOT, tree.levels, tree.indices, periodic=(True, True, True))
+        AdaptiveTree(ORIGIN, LATTICE, tree.levels, tree.indices, periodic=(True, True, True))
 
     # Split the inner corner of the level-3 patch. Its seven level-2
     # neighbors must split, forcing splits in the level-1 ring as well.
@@ -70,7 +71,7 @@ def test_balance_propagates_across_levels_in_both_directions() -> None:
 
 
 def test_union_takes_the_finer_partition_without_extra_splits() -> None:
-    base = AdaptiveTree.uniform(ROOT, 1)
+    base = AdaptiveTree.uniform(ORIGIN, LATTICE, 1)
     left = base.refine(np.arange(8) == 0, max_level=3)
     left = left.refine(np.arange(15) == 0, max_level=3)
     right = base.refine(np.arange(8) == 7, max_level=3)
@@ -81,4 +82,17 @@ def test_union_takes_the_finer_partition_without_extra_splits() -> None:
     )
     np.testing.assert_array_equal(union.morton, np.union1d(left.morton, right.morton))
     with pytest.raises(ValueError, match="overlap"):
-        AdaptiveTree(ROOT, np.array([0, 1]), np.zeros((2, 3), dtype=np.int64))
+        AdaptiveTree(ORIGIN, LATTICE, np.array([0, 1]), np.zeros((2, 3), dtype=np.int64))
+
+
+def test_cubic_geometry_and_solver_boundary_scope() -> None:
+    with pytest.raises(ValueError, match="cubic"):
+        AdaptiveTree.uniform(ORIGIN, np.diag([2.0, 2.0, 3.0]), 0)
+    with pytest.raises(ValueError, match="cubic"):
+        AdaptiveTree.uniform(ORIGIN, np.array([[1., 0., 0.], [0.6, 0.8, 0.], [0., 0., 1.]]), 0)
+    tree = AdaptiveTree.uniform(ORIGIN, LATTICE, 0, periodic=(True, True, False))
+    density = LeafDensity(tree, np.zeros((1, 1, 1, 1)))
+    with pytest.raises(ValueError, match="periodic"):
+        FastDmk(density)
+    with pytest.raises(ValueError, match="periodic"):
+        FastPeriodicDmk(density)
