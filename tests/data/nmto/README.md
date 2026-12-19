@@ -1,9 +1,9 @@
 # Periodic FP-NMTO regression fixtures
 
-These are regression inputs and outputs, not converged material predictions.
-The reference pair is pymuffintin `c65361493bb14d0d54525005c623ee9d9a3dfb86`
-and libmuffintin `f79d2ceeb3f24bbd2961af637466254523938d76` (release,
-`fft-fftw`). Both routes use the original masked interstitial projection.
+These are regression inputs and continuity observations, not converged
+material predictions. The historical masked-route runner and four SCF
+trajectories are available at pymuffintin `5087a28` with libmuffintin
+`f79d2cee`; they do not describe the raw interstitial projection.
 
 ## Diamond
 
@@ -14,46 +14,8 @@ Input-V3 tasks refer to the decompressed `diamond.toml` next to the task.
 directory. The hard spheres have radius 1.4 bohr. Only the OMT task extends
 them to 1.75 bohr, beyond half the nearest-neighbour distance of 2.919 bohr.
 
-Each `<route>-mpi<ranks>.npz` comes from a separate call to `run_nmto_scf`
-with that many MPI ranks. Compare like rank counts. The first history row
-is the single step on the unchanged atomic density; later rows include
-mixing. Both tasks reached their short-run stopping criteria on step four.
-The last `E_tot` is the SCF reference in Ha per primitive cell.
-
-| Keys | Contents and leading axes |
-|---|---|
-| `k_fractional`, `k_weights` | Irreducible points and weights in solver order |
-| `V_0`, `E_tot`, `density_rms` | Reference constant (Ha), total energy and native density residual by iteration |
-| `N_rep`, `N_occ`, `N_total` | Valence count **before** scaling, occupied valence count and normalized output including core (electrons/cell), by iteration |
-| `jets.*` | All `BoundaryJets` fields by iteration, in site and real-harmonic order. The runner maps `kink_radii` to the frozen key `jets.potential_radii`. |
-| `H_ref`, `S_ref`, `delta_H` | Nonorthogonal matrices by iteration and k point, before adding the Hermitian correction to the reference Hamiltonian |
-| `antihermitian` | Frobenius norm of the correction minus its adjoint **before** projection, by iteration and k point |
-| `eigenvalues` | Corrected band energies (Ha) by iteration and k point |
-| `radial.<site>.<l>.*`, `omt.*` | First-step radial constructor inputs and, for OMT, shell reference and fit diagnostics, without an iteration axis |
-
-## Class-R replay
-
-`check_nmto_r1.py` and the four `*-mpi*.npz` trajectories describe the
-masked route and are valid only through pymuffintin `5087a28`. Run from
-that checkout root with the pinned native build above and one thread per
-rank. This standalone comparison is not collected by pytest.
-For the radial refactor, append `--check-radials` to the script invocation
-to include the first-step radial samples and OMT fit.
-
-```sh
-for ranks in 1 2; do
-    mpiexec -n "$ranks" python -m mpi4py tests/check_nmto_r1.py || exit 1
-done
-```
-
-The check uses ordinary solver return values and copies shared arrays
-before each iteration ends. It requires four iterations, checks each
-energy and unscaled charge against the corresponding trajectory, and
-scores matrices and bands separately at each k point. The archived
-`delta_H` is the Hermitian correction used in the Hamiltonian. Only the
-anti-Hermitian norm, not the entire unprojected matrix, was archived
-before projection. That norm, the density residuals, `N_occ` and `N_total`
-are reported only. The charge comparison is on `N_rep` before scaling.
+The frozen spherical-MT and OMT tasks use the same starting density,
+three energy nodes and three irreducible k points.
 
 ## Class-A interstitial replay
 
