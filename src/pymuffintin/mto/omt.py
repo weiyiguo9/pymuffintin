@@ -65,42 +65,31 @@ class OmtFit:
         return evaluate_omt(self, points)
 
 
-def _nearest_displacement(
-    displacement: FloatArray,
+def _nearest_image_distances(
+    displacements: FloatArray,
     lattice: FloatArray,
     inverse_lattice: FloatArray,
-    *,
-    exclude_zero_translation: bool = False,
 ) -> FloatArray:
-    """Return the exact closest image of one Cartesian displacement.
+    """Return exact nearest-image distances for a batch of displacements.
 
-    Rounding fractional coordinates is not exact in a skew cell.  After an
-    initial candidate is found, the inverse lattice supplies a finite box
-    containing every lattice translation which could improve it; that box is
-    searched exhaustively.
+    Fractional-coordinate rounding supplies an upper bound for the nearest
+    image, not necessarily the nearest image itself in a skew cell.  The
+    inverse lattice turns the largest rounded-candidate norm in the batch
+    into a finite translation box containing every possible improvement.
     """
 
-    fractional = solve(lattice.T, displacement)
-    rounded = np.rint(fractional).astype(np.int64)
-    if exclude_zero_translation and np.all(rounded == 0):
-        initial_translations = np.array(
-            [shift for shift in product((-1, 0, 1), repeat=3) if shift != (0, 0, 0)],
-            dtype=np.int64,
-        )
-        initial_images = contract(
-            "ni,ij->nj", fractional[None, :] - initial_translations, lattice
-        )
-        initial_norms = np.linalg.norm(initial_images, axis=1)
-        best_index = int(np.argmin(initial_norms))
-        best = initial_images[best_index]
-        best_norm = float(initial_norms[best_index])
-    else:
-        best = contract("i,ij->j", fractional - rounded, lattice)
-        best_norm = float(np.linalg.norm(best))
+    vectors = np.asarray(displacements, dtype=float)
+    if len(vectors) == 0:
+        return np.empty(0, dtype=float)
 
-    coordinate_bounds = best_norm * np.linalg.norm(inverse_lattice, axis=0)
-    lower = np.ceil(fractional - coordinate_bounds).astype(np.int64)
-    upper = np.floor(fractional + coordinate_bounds).astype(np.int64)
+    fractional = solve(lattice.T, vectors.T).T
+    fractional -= np.floor(fractional)
+    rounded = np.rint(fractional)
+    initial_images = contract("ni,ij->nj", fractional - rounded, lattice)
+    initial_norms = np.linalg.norm(initial_images, axis=1)
+    coordinate_bounds = np.max(initial_norms) * np.linalg.norm(inverse_lattice, axis=0)
+    lower = np.ceil(-coordinate_bounds).astype(np.int64)
+    upper = np.floor(1.0 + coordinate_bounds).astype(np.int64)
     translations = np.array(
         list(
             product(
@@ -111,11 +100,47 @@ def _nearest_displacement(
         ),
         dtype=np.int64,
     )
-    if exclude_zero_translation:
-        translations = translations[np.any(translations != 0, axis=1)]
-    images = contract("ni,ij->nj", fractional[None, :] - translations, lattice)
-    norms = np.linalg.norm(images, axis=1)
-    return images[int(np.argmin(norms))]
+
+    distances = np.empty(len(vectors), dtype=float)
+    chunk_size = max(1, 500_000 // len(translations))
+    for start in range(0, len(vectors), chunk_size):
+        stop = min(start + chunk_size, len(vectors))
+        images = contract(
+            "nki,ij->nkj",
+            fractional[start:stop, None, :] - translations[None, :, :],
+            lattice,
+        )
+        distances[start:stop] = np.min(np.linalg.norm(images, axis=2), axis=1)
+    return distances
+
+
+def _shortest_lattice_distance(
+    lattice: FloatArray, inverse_lattice: FloatArray
+) -> float:
+    """Return the exact shortest nonzero lattice translation length."""
+
+    initial_translations = np.array(
+        [shift for shift in product((-1, 0, 1), repeat=3) if shift != (0, 0, 0)],
+        dtype=np.int64,
+    )
+    initial_images = contract("ni,ij->nj", -initial_translations, lattice)
+    best_norm = float(np.min(np.linalg.norm(initial_images, axis=1)))
+    coordinate_bounds = best_norm * np.linalg.norm(inverse_lattice, axis=0)
+    lower = np.ceil(-coordinate_bounds).astype(np.int64)
+    upper = np.floor(coordinate_bounds).astype(np.int64)
+    translations = np.array(
+        list(
+            product(
+                range(lower[0], upper[0] + 1),
+                range(lower[1], upper[1] + 1),
+                range(lower[2], upper[2] + 1),
+            )
+        ),
+        dtype=np.int64,
+    )
+    translations = translations[np.any(translations != 0, axis=1)]
+    images = contract("ni,ij->nj", -translations, lattice)
+    return float(np.min(np.linalg.norm(images, axis=1), initial=best_norm))
 
 
 def periodic_distances(
@@ -130,10 +155,15 @@ def periodic_distances(
     cell = np.asarray(lattice, dtype=float)
     inverse_cell = inv(cell)
     distances = np.empty((len(sample_points), len(sites)), dtype=float)
-    for point_index, point in enumerate(sample_points):
-        for site_index, center in enumerate(sites):
-            image = _nearest_displacement(point - center, cell, inverse_cell)
-            distances[point_index, site_index] = np.linalg.norm(image)
+    if len(sample_points) == 0 or len(sites) == 0:
+        return distances
+    point_chunk_size = max(1, 100_000 // len(sites))
+    for start in range(0, len(sample_points), point_chunk_size):
+        stop = min(start + point_chunk_size, len(sample_points))
+        displacements = sample_points[start:stop, None, :] - sites[None, :, :]
+        distances[start:stop] = _nearest_image_distances(
+            displacements.reshape(-1, 3), cell, inverse_cell
+        ).reshape(stop - start, len(sites))
     return distances
 
 
@@ -207,19 +237,18 @@ def overlap_fractions(
     radii = np.asarray(potential_radii, dtype=float)
     inverse_cell = inv(cell)
     result = np.empty((len(sites), len(sites)), dtype=float)
-    for left in range(len(sites)):
-        for right in range(left, len(sites)):
-            displacement = sites[left] - sites[right]
-            image = _nearest_displacement(
-                displacement,
-                cell,
-                inverse_cell,
-                exclude_zero_translation=left == right,
-            )
-            distance = np.linalg.norm(image)
-            fraction = (radii[left] + radii[right]) / distance - 1.0
-            result[left, right] = fraction
-            result[right, left] = fraction
+    if len(sites) == 0:
+        return result
+    diagonal_distance = _shortest_lattice_distance(cell, inverse_cell)
+    diagonal = 2.0 * radii / diagonal_distance - 1.0
+    np.fill_diagonal(result, diagonal)
+    left, right = np.triu_indices(len(sites), k=1)
+    if len(left):
+        displacements = sites[left] - sites[right]
+        distances = _nearest_image_distances(displacements, cell, inverse_cell)
+        fractions = (radii[left] + radii[right]) / distances - 1.0
+        result[left, right] = fractions
+        result[right, left] = fractions
     return result
 
 
@@ -294,16 +323,16 @@ def nearest_neighbor_distance(lattice: FloatArray, centers: FloatArray) -> float
     cell = np.asarray(lattice, dtype=float)
     sites = np.asarray(centers, dtype=float)
     inverse_cell = inv(cell)
-    best = np.inf
-    for left in range(len(sites)):
-        for right in range(left, len(sites)):
-            image = _nearest_displacement(
-                sites[left] - sites[right],
-                cell,
-                inverse_cell,
-                exclude_zero_translation=left == right,
-            )
-            best = min(best, float(np.linalg.norm(image)))
+    if len(sites) == 0:
+        return np.inf
+    best = _shortest_lattice_distance(cell, inverse_cell)
+    left, right = np.triu_indices(len(sites), k=1)
+    if len(left):
+        displacements = sites[left] - sites[right]
+        best = min(
+            best,
+            float(np.min(_nearest_image_distances(displacements, cell, inverse_cell))),
+        )
     return best
 
 
