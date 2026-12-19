@@ -1,4 +1,5 @@
 import numpy as np
+from scipy.special import sph_harm_y
 
 from pymuffintin.mto import (
     RealHarmonic,
@@ -11,6 +12,70 @@ from pymuffintin.mto import (
     usw_matrices,
     usw_matrices_with_energy_derivative,
 )
+from pymuffintin.mto.usw import (
+    complex_spherical_harmonics,
+    real_spherical_harmonics,
+    real_spherical_harmonics_with_gradients,
+)
+
+
+def test_shared_harmonic_conventions_and_orthonormality() -> None:
+    l_max = 6
+    channels = tuple(RealHarmonic(l, m) for l in range(l_max + 1) for m in range(-l, l + 1))
+    cosine, weights = np.polynomial.legendre.leggauss(l_max + 1)
+    n_phi = 2 * l_max + 1
+    theta = np.arccos(np.repeat(cosine, n_phi))
+    phi = 2 * np.pi * np.tile(np.arange(n_phi), len(cosine)) / n_phi
+    directions = np.column_stack((
+        np.sin(theta) * np.cos(phi), np.sin(theta) * np.sin(phi), np.cos(theta),
+    ))
+    expected = np.column_stack([sph_harm_y(c.l, c.m, theta, phi) for c in channels])
+    complex_values = complex_spherical_harmonics(directions, channels)
+    np.testing.assert_allclose(complex_values, expected, atol=2e-14, rtol=0)
+
+    real = real_spherical_harmonics(directions, channels)
+    for i, channel in enumerate(channels):
+        m = channel.m
+        if m > 0:
+            target = np.sqrt(2.0) * (-1) ** m * expected[:, i].real
+        elif m < 0:
+            target = -np.sqrt(2.0) * expected[:, i - 2 * m].imag
+        else:
+            target = expected[:, i].real
+        np.testing.assert_allclose(real[:, i], target, atol=2e-14, rtol=0)
+
+    measure = np.repeat(weights, n_phi) * (2 * np.pi / n_phi)
+    for values in (real, complex_values):
+        gram = values.conj().T @ (measure[:, None] * values)
+        np.testing.assert_allclose(gram, np.eye(len(channels)), atol=2e-14, rtol=0)
+
+
+def test_tangential_harmonic_gradients_and_center_convention() -> None:
+    channels = tuple(RealHarmonic(l, m) for l in range(7) for m in range(-l, l + 1))
+    degrees = np.array([c.l for c in channels])
+    directions = np.array([[0., 0., 1.], [0., 0., -1.], [1., 2., -3.], [-2., 3., 1.]])
+    directions /= np.linalg.norm(directions, axis=1, keepdims=True)
+    values, gradients = real_spherical_harmonics_with_gradients(directions, channels)
+    np.testing.assert_allclose(
+        values, real_spherical_harmonics(directions, channels), atol=2e-14, rtol=0
+    )
+
+    def solid(points):
+        radii = np.linalg.norm(points, axis=1)
+        return radii[:, None] ** degrees * real_spherical_harmonics(points, channels)
+
+    # At unit radius the radial derivative of r^l Y_lm is l Y_lm.
+    h = 1e-6
+    for axis, step in enumerate(h * np.eye(3)):
+        difference = (solid(directions + step) - solid(directions - step)) / (2 * h)
+        tangent = difference - directions[:, axis, None] * degrees * values
+        np.testing.assert_allclose(gradients[:, axis], tangent, atol=3e-9, rtol=0)
+
+    center_and_pole = np.array([[0., 0., 0.], [0., 0., 1.]])
+    complex_values = complex_spherical_harmonics(center_and_pole, channels)
+    real, gradients = real_spherical_harmonics_with_gradients(center_and_pole, channels)
+    for array in (complex_values, real, gradients):
+        np.testing.assert_array_equal(array[0], array[1])
 
 
 def test_single_sphere_usw_and_vd_super_unitary_jets() -> None:
