@@ -84,6 +84,38 @@ For the worst level, the masked result approached the raw reference
 roughly as $1/G$: 656, 191 and 118 meV at 7, 24 and 40 inverse bohr.
 The 1.0 meV bound was therefore out of reach on this ladder.
 
+## Class-A spline replay
+
+Use [the standalone runner](../../check_nmto_s1.py) with libmuffintin
+`03e4fc1` and one thread. Use the P4 source tree only on the first call.
+For example, from the P5 checkout with `P4_SRC` pointing to the P4
+`src` directory and `REFERENCE` naming a temporary output file:
+
+```sh
+PYTHONPATH="$P4_SRC" python tests/check_nmto_s1.py --write-p4-reference "$REFERENCE"
+PYTHONPATH="$PWD/src" python tests/check_nmto_s1.py --compare "$REFERENCE"
+```
+
+The shell target on $[1,1.5]$ bohr is
+$v(r)=(1-x)^3(1+3x+6x^2)\exp(-r)$ with $x=2(r-1)$.
+The fit uses the exact left jet, samples on the remaining 16 of 17
+exponential knots and a zero right jet. Compare on 4,095 uniformly spaced
+interior points and evaluate the endpoint derivatives analytically.
+
+Both energy calculations use the first iteration on the same starting
+density and the native shell knots. The runner records the P5 energy
+per atom, the unmodified P4 result and their absolute difference. The
+user removed Q3 from the verdict on 2026-12-20: the proposed fourfold
+linear reference had rank 22 for 53 columns on this quadrature. Only
+the shell fit and the density jumps are scored.
+
+| Quantity | Absolute bound |
+|---|---|
+| Interior shell error | $10^{-8}$ Ha |
+| Shell endpoint residuals, orders 0, 1, 2 | $10^{-13}$, $10^{-12}$, $10^{-10}$ in atomic units |
+| Schrödinger density jumps, orders 0, 1, 2 at both radii | $10^{-13}$, $10^{-10}$, $10^{-8}$ in atomic units |
+| P5 versus native-knot P4 total energy | Record only (Ha/atom) |
+
 ## Continuity
 
 `continuity.npz` holds observations, not zero-jump targets. The three-node
