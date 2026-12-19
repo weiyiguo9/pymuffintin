@@ -1,9 +1,22 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
-from pymuffintin.mto.full_potential import PotentialSamples, quadrature_overlap
+from pymuffintin.mto.full_potential import (
+    PotentialSamples,
+    quadrature_overlap,
+    sample_potential_fields,
+)
 from pymuffintin.mto.usw import RealHarmonic
+
+
+def test_sampling_rejects_a_masked_only_native_export() -> None:
+    with pytest.raises(ValueError, match="raw_components_version = 1"):
+        sample_potential_fields(
+            4.0 * np.eye(3), np.zeros((1, 3)), np.ones(1), (RealHarmonic(0, 0),),
+            {"g_vectors": np.zeros((1, 3)), "components": np.zeros((4, 1))}, 2,
+        )
 
 
 def test_quadrature_overlap_uses_bare_weights_and_all_kh_components() -> None:

@@ -310,13 +310,18 @@ def solve_nmto_core(
     return core
 
 
-def interstitial_reference_constant(exported: Mapping[str, object]) -> float:
-    """Return the regional spherical-MT constant (the masked G=0 coefficient)."""
+def interstitial_reference_constant(
+    exported: Mapping[str, object], lattice: FloatArray, hard_radii: FloatArray
+) -> float:
+    """Average V over the interstitial, excluding its continuation inside spheres."""
     vectors = np.asarray(exported["g_vectors"])
     zero = np.flatnonzero(np.all(vectors == 0, axis=1))
     if len(zero) != 1:
         raise ValueError("current potential must contain exactly one interstitial G=0")
-    return float(np.asarray(exported["components"])[0, zero[0]].real)
+    volume = abs(np.linalg.det(lattice))
+    theta_zero = 1.0 - (4.0 * np.pi / 3.0) * np.sum(hard_radii**3) / volume
+    masked_zero = np.asarray(exported["components"])[0, zero[0]].real
+    return float(masked_zero / theta_zero)
 
 
 def fit_omt_radial_wells(
@@ -509,7 +514,7 @@ def sample_nmto_radials(
                 )
                 increments = np.asarray(exported["mt_mesh_increment"], dtype=np.float64)
                 if omt_radii is None:
-                    constant = interstitial_reference_constant(exported)
+                    constant = interstitial_reference_constant(exported, lattice, hard_radii)
                     meshes = samples.radii
                     wells = samples.spherical
                 else:

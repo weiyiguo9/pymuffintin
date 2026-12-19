@@ -812,12 +812,12 @@ def recipe_annotations(scf_input: NmtoScfInput) -> dict[str, str]:
     return {
         "nmto.recipe.family": "fp-nmto",
         "nmto.recipe.full_potential": settings.full_potential,
-        "nmto.recipe.interstitial_projection": "masked",
+        "nmto.recipe.interstitial_projection": "raw",
         "nmto.recipe.reference_potential": (
             "omt-shells" if omt else "spherical-mt"
         ),
         "nmto.recipe.reference_constant": (
-            "least-squares" if omt else "interstitial-g0"
+            "least-squares" if omt else "interstitial-mean"
         ),
         "nmto.recipe.hard_sphere_radii_bohr": ",".join(repr(float(r)) for r in hard),
         "nmto.recipe.potential_sphere_radii_bohr": ",".join(

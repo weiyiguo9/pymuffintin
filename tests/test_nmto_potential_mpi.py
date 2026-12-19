@@ -79,7 +79,7 @@ def test_native_carbon_blocks_match_serial() -> None:
             mt, density, "pbe", angular_order=17, parallel=parallel, timing=timing
         )
         core = solve_nmto_core(mt, station, potential, parallel=parallel, timing=timing)
-        _, radials, jets, zero, _ = sample_nmto_radials(
+        _, radials, jets, zero, samples = sample_nmto_radials(
             mt, potential, equations, energies, channels, lattice, positions,
             np.array([1.5]), 4, parallel=parallel, timing=timing,
         )
@@ -129,5 +129,19 @@ def test_native_carbon_blocks_match_serial() -> None:
                         np.testing.assert_allclose(actual[:, col], source, rtol=1e-10, atol=1e-12)
                 exported = reference.export_interstitial()
                 origin = np.flatnonzero(np.all(exported["g_vectors"] == 0, axis=1))[0]
-                np.testing.assert_allclose(zero, exported["components"][0, origin].real,
-                                           rtol=1e-10, atol=1e-12)
+                theta_zero = 1.0 - 4.0 * math.pi * 1.5**3 / (3.0 * 4.0**3)
+                np.testing.assert_allclose(
+                    zero, exported["components"][0, origin].real / theta_zero,
+                    rtol=1e-10, atol=1e-12,
+                )
+                raw = exported["raw_components"]
+                np.testing.assert_allclose(
+                    potential.export_interstitial()["raw_components"], raw,
+                    rtol=0.0, atol=1e-11,
+                )
+                fractional = samples.interstitial_points @ np.linalg.inv(lattice)
+                phase = 2j * math.pi * (fractional @ exported["g_vectors"].T)
+                np.testing.assert_allclose(
+                    samples.interstitial_values, np.exp(phase) @ raw[0],
+                    rtol=1e-10, atol=1e-12,
+                )

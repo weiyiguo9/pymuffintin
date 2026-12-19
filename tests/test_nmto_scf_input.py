@@ -359,9 +359,9 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
 
     default = recipe_annotations(_diamond_input(_settings()))
     assert default["nmto.recipe.full_potential"] == "regional-fft"
-    assert default["nmto.recipe.interstitial_projection"] == "masked"
+    assert default["nmto.recipe.interstitial_projection"] == "raw"
     assert default["nmto.recipe.reference_potential"] == "spherical-mt"
-    assert default["nmto.recipe.reference_constant"] == "interstitial-g0"
+    assert default["nmto.recipe.reference_constant"] == "interstitial-mean"
     assert default["nmto.recipe.augmentation"] == "single-hard-sphere"
     assert default["nmto.recipe.hard_sphere_radii_bohr"] == "1.4,1.4"
     nearest = float(default["nmto.recipe.nearest_neighbor_bohr"])

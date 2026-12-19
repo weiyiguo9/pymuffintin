@@ -31,6 +31,10 @@ def _hydrogen_iteration_input():
     # This fixture supplies a frozen potential, not an SCF restart density.
     # Use its real native radial solver and the native regional-density type.
     frozen = physics.export_frozen_potential()
+    # Hydrogen's frozen interstitial is identically zero. Specify its smooth
+    # continuation explicitly: checkpoints do not store the SCF raw export.
+    frozen["raw_components_version"] = 1
+    frozen["raw_components"] = np.zeros_like(frozen["components"])
 
     potential = SimpleNamespace(export_interstitial=lambda: frozen)
     zero_density = native.RegionalDensity(

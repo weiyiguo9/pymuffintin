@@ -286,7 +286,7 @@ The full-potential route is independent of the reference potential.
 It requires a regional field layout and G vectors. Both Python and TOML
 reject `mt-bdmk` and the `[task.scf.nmto.bdmk]` table before checkpoint
 loading. Checkpoints record `nmto.recipe.full_potential` and
-`nmto.recipe.interstitial_projection` (currently `masked`).
+`nmto.recipe.interstitial_projection` (`raw`, previously `masked`).
 
 These are example settings, not converged diamond parameters. The reference
 energy is a numerical splitting parameter, not a shift of the physical energy
@@ -314,9 +314,26 @@ density and potential live in the `libmuffintin` regional field (muffin-tin
 harmonics plus interstitial Fourier components) and the Coulomb problem is
 solved by the native regional solver.
 
+Both the matrix correction and the OMT fit sample the unmasked
+interstitial potential outside the hard spheres. This requires
+`RegionalPotential.export_interstitial()` with `raw_components_version = 1`.
+Using `raw_components` avoids reconstructing a discontinuous sphere mask.
+The masked `components` remain the LAPW operator input. Their zero mode
+also gives the integral needed for the spherical-MT reference, without
+including the unphysical continuation inside the spheres:
+
+```math
+V_0 = \frac{\tilde V_{\mathrm{masked}}(\mathbf 0)}{\Theta_0},
+\qquad \Theta_0 = 1 - \frac{4\pi}{3\Omega}\sum_R a_R^3.
+```
+
+`nmto.recipe.reference_constant` records `interstitial-mean` for this
+choice, `interstitial-g0` for the earlier cell-normalized value, and
+`least-squares` for the fitted OMT constant.
+
 | Dimension | `reference-potential = "spherical-mt"` (default) | `reference-potential = "omt"` |
 |---|---|---|
-| Reference potential | spherical average inside each hard sphere, constant `V_I(G=0)` outside | overlapping wells: the same spherical average inside the hard sphere `a`, a least-squares piecewise-linear tail on `a < r <= s`, and a least-squares constant `V0` |
+| Reference potential | spherical average inside each hard sphere, interstitial mean $V_0$ outside | overlapping wells: the same spherical average inside the hard sphere $a$, a least-squares piecewise-linear tail on $a < r \le s$, and a least-squares constant $V_0$ |
 | Sphere radii | one radius `a` per site plays every role: USW hard sphere, kink sphere, augmentation partition, regional-field boundary | the same `a`, plus potential radii `s >= a` that may overlap |
 | Radial functions | native solve to `a`; kink jets at `a` | native solve of the well to `s`; free continuation `u0` back to `a` matching value and mass-weighted flux at `s`; kink jets from `u0` at `a` |
 | Augmentation | own active partial wave inside the own hard sphere, envelope elsewhere | additionally `(u-u0)/u0(a)` on every shell, additive across overlapping shells and into other hard spheres |

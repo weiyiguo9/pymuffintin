@@ -81,10 +81,15 @@ def sample_potential_fields(
     potential_export: Mapping[str, object],
     angular_order: int,
 ) -> PotentialSamples:
-    """Reconstruct the full potential on the fixed interstitial and sphere quadrature."""
+    """Reconstruct the unmasked field outside hard spheres and the MT field inside."""
 
+    if potential_export.get("raw_components_version") != 1:
+        raise ValueError(
+            "NMTO requires libmuffintin RegionalPotential.export_interstitial() "
+            "with raw_components_version = 1"
+        )
     vectors = np.asarray(potential_export["g_vectors"], dtype=np.int64)
-    components = np.asarray(potential_export["components"], dtype=np.complex128)
+    components = np.asarray(potential_export["raw_components"], dtype=np.complex128)
     counts, fractional = uniform_grid(vectors)
     points = fractional @ direct_lattice
     fourier_grid = np.zeros(tuple(counts), dtype=np.complex128)
