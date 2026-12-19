@@ -351,8 +351,11 @@ checks are not diamond material-accuracy or scaling acceptance.
 For opt-in phase measurements, pass
 `timing_callback=lambda iteration, phase, seconds: print(iteration, phase, seconds)`
 to `run_nmto_scf`. Only rank 0 invokes it; ordinary runs do not print timings.
-Subphase timings are nested (for example, FFT planning is part of potential
-preparation, and radial solving is part of NMTO); do not sum all callbacks.
+Serial and MPI runs both report `radial.prepare` for spherical MT or
+`radial.reference` for OMT, followed by `radial.solve`. These are part of
+`nmto`; there is no separate `radial` event. Phase timings can overlap
+(for example, FFT planning is part of potential preparation), so do not
+sum all callbacks.
 The native Python extension enables `fft-fftw` by default and requires system
 FFTW libraries. On Homebrew macOS, set
 `LIBRARY_PATH="$(brew --prefix fftw)/lib"` when building the extension.

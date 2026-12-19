@@ -153,12 +153,27 @@ def test_nmto_fixed_blocks_share_readonly_source() -> None:
         np.testing.assert_array_equal(output, 2.0 * expected)
 
 
-def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands() -> None:
+@pytest.mark.parametrize(
+    ("route", "preparation"),
+    [("spherical-mt", "radial.prepare"), ("omt", "radial.reference")],
+)
+def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
+    route: str, preparation: str
+) -> None:
     MPI = _mpi()
     comm = MPI.COMM_WORLD
     scf_input, potential, core, projected = _hydrogen_iteration_input()
 
-    serial = _solve_nmto_iteration(scf_input, potential, core)
+    scf_input.settings.reference_potential = route
+    phases = []
+
+    def timing(phase, seconds):
+        if phase.startswith("radial"):
+            phases.append(phase)
+
+    serial = _solve_nmto_iteration(scf_input, potential, core, timing=timing)
+    assert phases == [preparation, "radial.solve"]
+    phases.clear()
     serial_projected = {key: value.copy() for key, value in projected.items()}
     with NmtoParallel(comm) as parallel:
         distributed = _solve_nmto_iteration(
@@ -166,7 +181,9 @@ def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands() -> None:
             potential if comm.rank == 0 else None,
             core if comm.rank == 0 else None,
             parallel=parallel,
+            timing=timing,
         )
+        assert phases == ([preparation, "radial.solve"] if comm.rank == 0 else [])
         if comm.rank == 0:
             distributed_density = _export_density(distributed.output_density)
         else:

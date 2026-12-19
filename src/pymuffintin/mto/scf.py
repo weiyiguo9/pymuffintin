@@ -906,21 +906,20 @@ def _solve_nmto_iteration(
     omt_radii = (
         scf_input.potential_sphere_radii if settings.reference_potential == "omt" else None
     )
-    with nullcontext() if parallel is not None else timed_phase("radial", timing, None):
-        reference, radial_samples, jets, interstitial_zero, potential_samples = sample_nmto_radials(
-            scf_input.native,
-            potential,
-            scf_input.radial_equations,
-            settings.energy_mesh,
-            channels,
-            direct,
-            scf_input.fractional_positions,
-            scf_input.muffin_tin_radii,
-            settings.matrix_angular_order,
-            omt_radii=omt_radii,
-            parallel=parallel,
-            timing=timing if parallel is not None or omt_radii is not None else None,
-        )
+    reference, radial_samples, jets, interstitial_zero, potential_samples = sample_nmto_radials(
+        scf_input.native,
+        potential,
+        scf_input.radial_equations,
+        settings.energy_mesh,
+        channels,
+        direct,
+        scf_input.fractional_positions,
+        scf_input.muffin_tin_radii,
+        settings.matrix_angular_order,
+        omt_radii=omt_radii,
+        parallel=parallel,
+        timing=timing,
+    )
     reference_rms = np.nan if reference is None else reference.diagnostics.weighted_rms
     interstitial_energies = np.asarray(settings.energy_mesh) - interstitial_zero
     with timed_phase("nmto.periodic_samples", timing, parallel):
