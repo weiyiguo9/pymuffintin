@@ -86,6 +86,34 @@ flattening order. `evaluate` samples the local polynomial, `refined` transfers
 it exactly to a finer tree, and `inner` uses the unweighted Chebyshev Gram
 matrix on the common refinement.
 
+`project_adaptive_density(tree, callable, order=..., tolerance=...,
+max_level=...)` samples only new leaves, one batch per populated level
+in a refinement round. It uses the volume-normalized $L^2$ norm of modes
+with at least one index $\geq \max(1,p-2)$, in absolute density units.
+This is an error indicator, not a bound. The result contains `density`,
+the final per-leaf `tail_rms` and the Morton indices `unresolved` of all
+leaves still above tolerance at the ceiling. Check those indices before
+treating the projection as resolved.
+
+For a periodic scalar density from irreducible k points, supply the raw
+callable, a `SymmetryDataset` as `symmetry` and the mesh's
+`active_operation_indices` as `symmetry_operation_indices`. Operations and
+site positions are fractional relative to the tree origin. Signed axis
+permutations and dyadic translations through `max_level` act directly
+on sampled cubes. The tree closes under the selected operations before
+sampling. A translation displaced by at most eight machine epsilons
+from the grid is accepted only if `fractional_positions` proves that
+the exact shift permutes sites within their crystallographic orbits.
+`translation_correction` reports the largest fractional adjustment.
+
+`LeafDensity.linear_combination(fields, weights)` and
+`field.rms_difference(other)` work on the union tree. After mixing,
+`field.coarsened(tolerance, min_level=result.symmetry_min_level)` applies
+the unweighted $L^2$ projection of sibling groups onto their parents.
+A merge requires both the lost detail and the parent tail to have RMS
+below $0.1$ times the tree tolerance, and must preserve 2:1 balance.
+The constant test function in the projection preserves charge.
+
 ```python
 import numpy as np
 from pymuffintin.coulomb import AdaptiveTree, FastPeriodicDmk, project_density

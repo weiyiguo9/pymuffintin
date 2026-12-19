@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TypeVar
@@ -13,7 +14,7 @@ from scipy.fft import dct, dctn, idctn
 from pymuffintin.contracts import require_array
 from pymuffintin.tensor import contract
 
-from .tree import AdaptiveTree, FloatArray, IntArray
+from .tree import AdaptiveTree, FloatArray, IntArray, _OCTANTS
 
 
 DensityArray = NDArray[np.float64] | NDArray[np.complex128]
@@ -81,6 +82,34 @@ def _refinement(order: int) -> FloatArray:
     return dct(samples, type=2, axis=1, norm="forward") * _dct_scale(order)[None, :, None]
 
 
+@lru_cache(maxsize=16)
+def _restriction(order: int) -> FloatArray:
+    """Unweighted L2 contribution of one child to the parent coefficients."""
+    gram = _gram(order, order)
+    return np.linalg.solve(gram, _refinement(order).swapaxes(1, 2) @ gram) / 2
+
+
+def _reference_inner(left: DensityArray, right: DensityArray) -> DensityArray:
+    gram = _gram(left.shape[-1], right.shape[-1])
+    weighted = contract("ia,jb,kc,nabc->nijk", gram, gram, gram, right)
+    return contract("nijk,nijk->n", left.conj(), weighted)
+
+
+def _tail_rms(coefficients: DensityArray) -> FloatArray:
+    """Unweighted RMS of modes with any index >= max(1, order - 2)."""
+    low = max(1, coefficients.shape[-1] - 2)
+    tail = coefficients.copy()
+    tail[:, :low, :low, :low] = 0
+    return np.sqrt(_reference_inner(tail, tail).real / 8)
+
+
+def _coefficients(values: DensityArray) -> DensityArray:
+    """DCT-II for a batch of complete nodal cubes, not necessarily the full tree."""
+    coefficients = dctn(values, type=2, axes=(1, 2, 3), norm="forward")
+    coefficients *= _tensor_scale(values.shape[1])
+    return coefficients
+
+
 def _evaluate(coefficients: DensityArray, xi: FloatArray) -> DensityArray:
     """Evaluate one shared polynomial or one polynomial per point."""
     basis = np.polynomial.chebyshev.chebvander(xi, coefficients.shape[-1] - 1)
@@ -116,9 +145,7 @@ class LeafField:
         p = values.shape[1]
         if p < 1 or values.shape[2:] != (p, p):
             raise ValueError("values must have equal positive orders on the three axes")
-        coefficients = dctn(values, type=2, axes=(1, 2, 3), norm="forward")
-        coefficients *= _tensor_scale(p)
-        return cls(tree, coefficients)
+        return cls(tree, _coefficients(values))
 
     def values(self) -> DensityArray:
         """Return nodal values in the same order as leaf_nodes."""
@@ -174,10 +201,80 @@ class LeafField:
         """Exact unweighted L2 inner product on the common partition."""
         tree = self.tree if self.tree is other.tree else self.tree.union(other.tree)
         left, right = self.refined(tree), other.refined(tree)
-        gram = _gram(self.order, other.order)
-        weighted = contract("ia,jb,kc,nabc->nijk", gram, gram, gram, right.coefficients)
-        products = contract("nijk,nijk->n", left.coefficients.conj(), weighted)
+        products = _reference_inner(left.coefficients, right.coefficients)
         return ((0.5 * tree.widths) ** 3 @ products).item()
+
+    @classmethod
+    def linear_combination(
+        cls: type[_Field], fields: Sequence[LeafField], weights: Sequence[float | complex] | DensityArray
+    ) -> _Field:
+        """Represent a weighted sum exactly on the union, at the highest input order."""
+        if not len(fields):
+            raise ValueError("linear combination requires at least one field")
+        factors = np.asarray(weights)
+        if factors.shape != (len(fields),):
+            raise ValueError("linear combination requires one scalar weight per field")
+        tree = fields[0].tree
+        for field in fields[1:]:
+            if tree is not field.tree:
+                tree = tree.union(field.tree)
+        order = max(field.order for field in fields)
+        dtype = np.result_type(factors.dtype, *(field.coefficients.dtype for field in fields))
+        coefficients = np.zeros((tree.levels.size, order, order, order), dtype=dtype)
+        for field, weight in zip(fields, factors, strict=True):
+            p = field.order
+            coefficients[:, :p, :p, :p] += weight * field.refined(tree).coefficients
+        return cls(tree, coefficients)
+
+    def rms_difference(self, other: LeafField) -> float:
+        """Return sqrt(integral |self - other|² / cell volume) on the union."""
+        difference = LeafField.linear_combination((self, other), (1.0, -1.0))
+        return float(np.sqrt(difference.inner(difference).real / difference.tree.width**3))
+
+    def coarsened(self: _Field, tolerance: float, *, min_level: int = 0) -> _Field:
+        """Merge balanced siblings while projection error and parent tail fit the budget.
+
+        Both RMS tests use unweighted density units on each parent and must be
+        below 0.1 * tolerance. Never form a parent below min_level. The L2
+        projection preserves charge because it includes the constant mode.
+        """
+        if not 0 <= tolerance < np.inf:
+            raise ValueError("tolerance must be finite and nonnegative")
+        if type(min_level) is not int or min_level < 0:
+            raise ValueError("min_level must be a nonnegative integer")
+        if tolerance == 0 or not self.tree.siblings.size:
+            return self
+
+        tree, coefficients = self.tree, self.coefficients
+        p = self.order
+        x, y, z = _OCTANTS.T
+        restrict, refine = _restriction(p), _refinement(p)
+        threshold = 0.1 * tolerance
+        while True:
+            groups = tree.siblings[tree.levels[tree.siblings[:, 0]] > min_level]
+            if not groups.size:
+                break
+            residual = coefficients[groups]
+            parents = contract("qia,qjb,qkc,nqabc->nijk", restrict[x], restrict[y], restrict[z], residual)
+            residual -= contract("qia,qjb,qkc,nabc->nqijk", refine[x], refine[y], refine[z], parents)
+            residual = residual.reshape(-1, p, p, p)
+            # Average the reference-cell integrals over the eight equal volumes.
+            error = np.sqrt(_reference_inner(residual, residual).real.reshape(-1, 8).sum(axis=1) / 64)
+            marked = np.zeros_like(tree.levels, dtype=bool)
+            marked[groups[(error < threshold) & (_tail_rms(parents) < threshold)]] = True
+            merged = tree.coarsen(marked)
+            if merged is tree:
+                break
+
+            # Each merged parent starts at its first child's Morton code.
+            owners = np.searchsorted(tree.morton, merged.morton)
+            replaced = tree.levels[owners] != merged.levels
+            parent_rows = np.empty_like(tree.levels)
+            parent_rows[groups[:, 0]] = np.arange(len(groups))
+            coefficients = coefficients[owners]
+            coefficients[replaced] = parents[parent_rows[owners[replaced]]]
+            tree = merged
+        return self if tree is self.tree else type(self)(tree, coefficients)
 
 
 class LeafDensity(LeafField):
