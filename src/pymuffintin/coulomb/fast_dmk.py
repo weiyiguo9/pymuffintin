@@ -19,16 +19,15 @@ from numpy.typing import NDArray
 from pymuffintin.contracts import require_array
 from pymuffintin.tensor import contract
 
-from .density import DensityArray, LeafDensity, _legendre_basis, _quadrature_rule
+from .density import DensityArray, LeafDensity, _density_partition, _legendre_basis, _quadrature_rule
 from .dmk import _local_remainder_integral
 from .kernels import CoulombKernelSplit, GaussianBand
-from .tree import LeafBox
+from .tree import OPEN, AdaptiveTree, LeafBox
 
 
 FloatArray = NDArray[np.float64]
 EquivalentArray: TypeAlias = NDArray[np.float64] | NDArray[np.complex128]
 CellIndex: TypeAlias = tuple[int, int, int]
-CellKey: TypeAlias = tuple[int, int, int, int]
 
 
 @dataclass(frozen=True)
@@ -77,19 +76,13 @@ class FastDmk:
     source_quadrature_order: int = 16
     local_quadrature_order: int = 10
     interpolation_order: int = 8
-    levels: tuple[int, ...] = field(init=False)
-    max_level: int = field(init=False)
-    leaf_keys: tuple[CellKey, ...] = field(init=False)
-    cells_by_level: tuple[tuple[CellKey, ...], ...] = field(init=False)
+    tree: AdaptiveTree = field(init=False)
     kernel_split: CoulombKernelSplit = field(init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, LeafBox):
-            raise TypeError("root must be a LeafBox")
-        if not isinstance(self.densities, tuple) or not self.densities:
-            raise ValueError("densities must be a nonempty tuple of LeafDensity objects")
-        if any(not isinstance(density, LeafDensity) for density in self.densities):
-            raise TypeError("densities must be a tuple of LeafDensity objects")
+        tree, densities = _density_partition(self.root, self.densities, periodic=OPEN)
+        object.__setattr__(self, "tree", tree)
+        object.__setattr__(self, "densities", densities)
         if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
             raise ValueError("tolerance must lie strictly between zero and one")
         for name, value in (
@@ -109,21 +102,12 @@ class FastDmk:
         if self.interpolation_order < polynomial_order:
             raise ValueError("interpolation_order must cover every Legendre coefficient")
 
-        levels, leaf_keys, cells_by_level = _build_hierarchy(
-            self.root,
-            tuple(density.box for density in self.densities),
-        )
-        max_level = max(levels)
-        object.__setattr__(self, "levels", levels)
-        object.__setattr__(self, "max_level", max_level)
-        object.__setattr__(self, "leaf_keys", leaf_keys)
-        object.__setattr__(self, "cells_by_level", cells_by_level)
         object.__setattr__(
             self,
             "kernel_split",
             CoulombKernelSplit(
                 root_width=self.root.width,
-                max_level=max_level,
+                max_level=tree.max_level,
                 tolerance=self.tolerance,
                 gaussian_order=self.gaussian_order,
             ),
@@ -147,7 +131,7 @@ class FastDmk:
         interpolation_nodes, _ = _quadrature_rule(self.interpolation_order)
         sources, upward_count = self._source_hierarchy(interpolation_nodes, dtype)
         target_cells = tuple(
-            _group_targets(targets, self.root, level) for level in range(self.max_level + 1)
+            _group_targets(targets, self.root, level) for level in range(self.tree.max_level + 1)
         )
 
         locals_by_cell: dict[CellIndex, EquivalentArray] = {}
@@ -155,7 +139,7 @@ class FastDmk:
         downward_count = 0
         child_interpolation = _child_interpolation_matrices(interpolation_nodes)
 
-        for level in range(self.max_level + 1):
+        for level in range(self.tree.max_level + 1):
             next_locals: dict[CellIndex, EquivalentArray] = {}
             if level > 0:
                 for cell in sorted(target_cells[level]):
@@ -203,9 +187,9 @@ class FastDmk:
         potential = _evaluate_target_locals(
             targets,
             self.root,
-            self.max_level,
+            self.tree.max_level,
             interpolation_nodes,
-            target_cells[self.max_level],
+            target_cells[self.tree.max_level],
             locals_by_cell,
             dtype,
         )
@@ -227,8 +211,7 @@ class FastDmk:
     ) -> tuple[tuple[dict[CellIndex, EquivalentArray], ...], int]:
         return _build_source_hierarchy(
             self.densities,
-            self.leaf_keys,
-            self.max_level,
+            self.tree,
             interpolation_nodes,
             self.source_quadrature_order,
             dtype,
@@ -248,10 +231,11 @@ class FastDmk:
                 tolerance=self.tolerance,
                 gaussian_order=self.gaussian_order,
             )
-            for level in range(self.max_level + 1)
+            for level in range(self.tree.max_level + 1)
         )
-        for density, key in zip(self.densities, self.leaf_keys, strict=True):
-            level, x, y, z = key
+        for density, level, (x, y, z) in zip(
+            self.densities, self.tree.levels, self.tree.indices, strict=True
+        ):
             split = split_by_level[level]
             width = self.root.width / 2**level
             radius = int(ceil(split.local_cutoff_radius / width)) + 1
@@ -273,112 +257,6 @@ class FastDmk:
                 )
                 count += 1
         return count
-
-
-def _build_hierarchy(
-    root: LeafBox,
-    leaves: tuple[LeafBox, ...],
-) -> tuple[tuple[int, ...], tuple[CellKey, ...], tuple[tuple[CellKey, ...], ...]]:
-    tolerance = 32.0 * np.finfo(np.float64).eps * max(
-        1.0, root.width, float(np.max(np.abs(root.center)))
-    )
-    root_lower = root.lower
-    levels: list[int] = []
-    keys: list[CellKey] = []
-    leaf_set: set[CellKey] = set()
-    internal_set: set[CellKey] = set()
-
-    for leaf_index, leaf in enumerate(leaves):
-        ratio = root.width / leaf.width
-        level = int(np.rint(np.log2(ratio)))
-        if level < 0 or not np.isclose(
-            leaf.width, root.width / 2**level, rtol=0.0, atol=tolerance
-        ):
-            raise ValueError(f"leaves[{leaf_index}] width is not dyadic relative to root")
-        if np.any(leaf.lower < root.lower - tolerance) or np.any(leaf.upper > root.upper + tolerance):
-            raise ValueError(f"leaves[{leaf_index}] lies outside root")
-        offsets = (leaf.lower - root_lower) / leaf.width
-        rounded = np.rint(offsets)
-        if not np.allclose(offsets, rounded, rtol=0.0, atol=tolerance / leaf.width):
-            raise ValueError(f"leaves[{leaf_index}] is not aligned to the dyadic root grid")
-        index = tuple(int(value) for value in rounded)
-        if any(value < 0 or value >= 2**level for value in index):
-            raise ValueError(f"leaves[{leaf_index}] lies outside root")
-        key = (level, *index)
-        if key in leaf_set:
-            raise ValueError(f"leaves[{leaf_index}] overlaps another leaf in volume")
-        for ancestor_level in range(level):
-            shift = level - ancestor_level
-            ancestor = (ancestor_level, *(value >> shift for value in index))
-            if ancestor in leaf_set:
-                raise ValueError(f"leaves[{leaf_index}] overlaps another leaf in volume")
-            internal_set.add(ancestor)
-        if key in internal_set:
-            raise ValueError(f"leaves[{leaf_index}] overlaps another leaf in volume")
-        leaf_set.add(key)
-        levels.append(level)
-        keys.append(key)
-
-    max_level = max(levels)
-    represented_cells = sum(2 ** (3 * (max_level - level)) for level in levels)
-    if represented_cells != 2 ** (3 * max_level):
-        raise ValueError("leaves must form a complete partition of root")
-
-    _validate_mild_balance(tuple(leaf_set), leaf_set, internal_set)
-    cells: list[set[CellKey]] = [set() for _ in range(max_level + 1)]
-    for key in leaf_set | internal_set:
-        cells[key[0]].add(key)
-    cells_by_level = tuple(tuple(sorted(level_cells)) for level_cells in cells)
-    return tuple(levels), tuple(keys), cells_by_level
-
-
-def _validate_mild_balance(
-    leaves: tuple[CellKey, ...],
-    leaf_set: set[CellKey],
-    internal_set: set[CellKey],
-) -> None:
-    for level, x, y, z in leaves:
-        size = 2**level
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    if dx == dy == dz == 0:
-                        continue
-                    neighbor = (x + dx, y + dy, z + dz)
-                    if any(index < 0 or index >= size for index in neighbor):
-                        continue
-                    covering_level = level
-                    covering: CellKey | None = (level, *neighbor)
-                    while covering_level >= 0 and covering not in leaf_set:
-                        covering_level -= 1
-                        if covering_level >= 0:
-                            shift = level - covering_level
-                            covering = (
-                                covering_level,
-                                *(index >> shift for index in neighbor),
-                            )
-                    if covering_level >= 0:
-                        if level - covering_level > 1:
-                            raise ValueError("touching leaves violate 2:1 balance")
-                        continue
-
-                    same_level_key = (level, *neighbor)
-                    if same_level_key not in internal_set:
-                        raise ValueError("leaves must form a complete partition of root")
-                    child_choices = []
-                    for offset in (dx, dy, dz):
-                        child_choices.append((1,) if offset < 0 else (0,) if offset > 0 else (0, 1))
-                    for bx in child_choices[0]:
-                        for by in child_choices[1]:
-                            for bz in child_choices[2]:
-                                child = (
-                                    level + 1,
-                                    2 * neighbor[0] + bx,
-                                    2 * neighbor[1] + by,
-                                    2 * neighbor[2] + bz,
-                                )
-                                if child in internal_set:
-                                    raise ValueError("touching leaves violate 2:1 balance")
 
 
 def _lagrange_matrix(nodes: FloatArray, points: FloatArray) -> FloatArray:
@@ -428,17 +306,15 @@ def _leaf_source_transform(
 
 def _build_source_hierarchy(
     densities: tuple[LeafDensity, ...],
-    leaf_keys: tuple[CellKey, ...],
-    max_level: int,
+    tree: AdaptiveTree,
     interpolation_nodes: FloatArray,
     quadrature_order: int,
     dtype: np.dtype[np.float64] | np.dtype[np.complex128],
 ) -> tuple[tuple[dict[CellIndex, EquivalentArray], ...], int]:
     levels: list[dict[CellIndex, EquivalentArray]] = [
-        {} for _ in range(max_level + 1)
+        {} for _ in tree.layers
     ]
-    for density, key in zip(densities, leaf_keys, strict=True):
-        level, x, y, z = key
+    for density, level, (x, y, z) in zip(densities, tree.levels, tree.indices, strict=True):
         levels[level][(x, y, z)] = _leaf_source_transform(
             density,
             interpolation_nodes,
@@ -448,7 +324,7 @@ def _build_source_hierarchy(
 
     transfer = _child_source_transfer_matrices(interpolation_nodes)
     upward_count = 0
-    for level in range(max_level, 0, -1):
+    for level in range(tree.max_level, 0, -1):
         for child in sorted(levels[level]):
             parent = tuple(index // 2 for index in child)
             bits = tuple(index - 2 * parent_axis for index, parent_axis in zip(child, parent))

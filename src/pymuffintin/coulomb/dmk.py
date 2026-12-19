@@ -17,9 +17,9 @@ from numpy.typing import NDArray
 
 from pymuffintin.contracts import require_array
 
-from .density import DensityArray, LeafDensity, _quadrature_rule
+from .density import DensityArray, LeafDensity, _density_partition, _quadrature_rule
 from .kernels import CoulombKernelSplit
-from .tree import AdaptiveTree, LeafBox
+from .tree import OPEN, AdaptiveTree, LeafBox
 
 
 FloatArray = NDArray[np.float64]
@@ -45,12 +45,9 @@ class ContinuousDmk:
     kernel_splits: tuple[CoulombKernelSplit, ...] = field(init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, LeafBox):
-            raise TypeError("root must be a LeafBox")
-        if not isinstance(self.densities, tuple) or not self.densities:
-            raise ValueError("densities must be a nonempty tuple of LeafDensity objects")
-        if any(not isinstance(density, LeafDensity) for density in self.densities):
-            raise TypeError("densities must be a tuple of LeafDensity objects")
+        tree, densities = _density_partition(self.root, self.densities, periodic=OPEN)
+        object.__setattr__(self, "tree", tree)
+        object.__setattr__(self, "densities", densities)
         if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
             raise ValueError("tolerance must lie strictly between zero and one")
         for name, value in (
@@ -66,7 +63,6 @@ class ContinuousDmk:
         if self.local_quadrature_order < polynomial_order:
             raise ValueError("local_quadrature_order must cover every Legendre coefficient")
 
-        tree = AdaptiveTree(self.root, tuple(density.box for density in self.densities))
         splits = tuple(
             CoulombKernelSplit(
                 root_width=self.root.width,
@@ -74,9 +70,8 @@ class ContinuousDmk:
                 tolerance=self.tolerance,
                 gaussian_order=self.gaussian_order,
             )
-            for level in tree.levels
+            for level in range(tree.max_level + 1)
         )
-        object.__setattr__(self, "tree", tree)
         object.__setattr__(self, "kernel_splits", splits)
 
     def apply(self, targets: FloatArray) -> DensityArray:
@@ -85,7 +80,8 @@ class ContinuousDmk:
         dtype = np.result_type(*(density.coefficients.dtype for density in self.densities))
         potential = np.zeros(targets.shape[0], dtype=dtype)
 
-        for density, split in zip(self.densities, self.kernel_splits, strict=True):
+        for density, level in zip(self.densities, self.tree.levels, strict=True):
+            split = self.kernel_splits[level]
             potential += density.radial_potential(
                 targets,
                 split.coarse_kernel,
@@ -103,7 +99,8 @@ class ContinuousDmk:
                         self.source_quadrature_order,
                     )
 
-        for density, split in zip(self.densities, self.kernel_splits, strict=True):
+        for density, level in zip(self.densities, self.tree.levels, strict=True):
+            split = self.kernel_splits[level]
             for target_index, target in enumerate(targets):
                 if density.box.distance_to(target) <= split.local_cutoff_radius:
                     potential[target_index] += _local_remainder_integral(

@@ -13,15 +13,13 @@ from numpy.typing import NDArray
 from pymuffintin.contracts import require_array
 from pymuffintin.tensor import contract
 
-from .density import LeafDensity, _quadrature_rule
+from .density import LeafDensity, _density_partition, _quadrature_rule
 from .dmk import _local_remainder_integral
 from .fast_dmk import (
     CellIndex,
-    CellKey,
     EquivalentArray,
     FloatArray,
     _box_distance_cells,
-    _build_hierarchy,
     _build_source_hierarchy,
     _cell_center,
     _child_interpolation_matrices,
@@ -30,7 +28,7 @@ from .fast_dmk import (
     _group_targets,
 )
 from .kernels import GaussianBand
-from .tree import LeafBox
+from .tree import PERIODIC, AdaptiveTree, LeafBox
 
 
 @dataclass(frozen=True)
@@ -78,10 +76,7 @@ class FastPeriodicDmk:
     source_quadrature_order: int = 16
     local_quadrature_order: int = 10
     interpolation_order: int = 24
-    levels: tuple[int, ...] = field(init=False)
-    max_level: int = field(init=False)
-    leaf_keys: tuple[CellKey, ...] = field(init=False)
-    cells_by_level: tuple[tuple[CellKey, ...], ...] = field(init=False)
+    tree: AdaptiveTree = field(init=False)
     ewald_alpha: float = field(init=False)
     real_bands: tuple[GaussianBand, ...] = field(init=False)
     reciprocal_order: int = field(init=False)
@@ -89,12 +84,9 @@ class FastPeriodicDmk:
     reciprocal_coefficients: NDArray[np.complex128] = field(init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, LeafBox):
-            raise TypeError("root must be a LeafBox")
-        if not isinstance(self.densities, tuple) or not self.densities:
-            raise ValueError("densities must be a nonempty tuple of LeafDensity objects")
-        if any(not isinstance(density, LeafDensity) for density in self.densities):
-            raise TypeError("densities must be a tuple of LeafDensity objects")
+        tree, densities = _density_partition(self.root, self.densities, periodic=PERIODIC)
+        object.__setattr__(self, "tree", tree)
+        object.__setattr__(self, "densities", densities)
         if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
             raise ValueError("tolerance must lie strictly between zero and one")
         for name, value in (
@@ -133,11 +125,6 @@ class FastPeriodicDmk:
         if abs(np.sum(charges)) > neutrality_tolerance:
             raise ValueError("periodic Coulomb density must have zero total charge")
 
-        levels, leaf_keys, cells_by_level = _build_hierarchy(
-            self.root,
-            tuple(density.box for density in self.densities),
-        )
-        max_level = max(levels)
         alpha = sqrt(logarithm) / self.root.width
         bands = tuple(
             _make_gaussian_band(
@@ -146,7 +133,7 @@ class FastPeriodicDmk:
                 self.root.width / 2**level,
                 self.gaussian_order,
             )
-            for level in range(max_level + 1)
+            for level in range(tree.max_level + 1)
         )
         indices = np.arange(-reciprocal_order, reciprocal_order + 1, dtype=np.float64)
         wave_numbers = np.asarray(2.0 * pi * indices / self.root.width, dtype=np.float64)
@@ -166,10 +153,6 @@ class FastPeriodicDmk:
         wave_numbers.setflags(write=False)
         reciprocal_coefficients.setflags(write=False)
 
-        object.__setattr__(self, "levels", levels)
-        object.__setattr__(self, "max_level", max_level)
-        object.__setattr__(self, "leaf_keys", leaf_keys)
-        object.__setattr__(self, "cells_by_level", cells_by_level)
         object.__setattr__(self, "ewald_alpha", alpha)
         object.__setattr__(self, "real_bands", bands)
         object.__setattr__(self, "reciprocal_order", reciprocal_order)
@@ -214,21 +197,20 @@ class FastPeriodicDmk:
         interpolation_nodes, _ = _quadrature_rule(self.interpolation_order)
         sources, upward_count = _build_source_hierarchy(
             self.densities,
-            self.leaf_keys,
-            self.max_level,
+            self.tree,
             interpolation_nodes,
             self.source_quadrature_order,
             np.dtype(np.complex128),
         )
         target_cells = tuple(
-            _group_targets(wrapped, self.root, level) for level in range(self.max_level + 1)
+            _group_targets(wrapped, self.root, level) for level in range(self.tree.max_level + 1)
         )
         child_interpolation = _child_interpolation_matrices(interpolation_nodes)
         locals_by_cell: dict[CellIndex, EquivalentArray] = {}
         same_level_count = 0
         downward_count = 0
 
-        for level in range(self.max_level + 1):
+        for level in range(self.tree.max_level + 1):
             shape = (self.interpolation_order,) * 3
             if level == 0:
                 next_locals: dict[CellIndex, EquivalentArray] = {
@@ -269,9 +251,9 @@ class FastPeriodicDmk:
             _evaluate_target_locals(
                 wrapped,
                 self.root,
-                self.max_level,
+                self.tree.max_level,
                 interpolation_nodes,
-                target_cells[self.max_level],
+                target_cells[self.tree.max_level],
                 locals_by_cell,
                 np.dtype(np.complex128),
             ),
@@ -288,8 +270,9 @@ class FastPeriodicDmk:
     ) -> int:
         count = 0
         length = self.root.width
-        for density, key in zip(self.densities, self.leaf_keys, strict=True):
-            level, x, y, z = key
+        for density, level, (x, y, z) in zip(
+            self.densities, self.tree.levels, self.tree.indices, strict=True
+        ):
             n_cells = 2**level
             width = length / n_cells
             cutoff = 0.5 * width

@@ -40,97 +40,259 @@ class LeafBox:
         return float(np.linalg.norm(displacement))
 
 
-@dataclass(frozen=True)
-class AdaptiveTree:
-    """Validated dyadic leaves and their closure-touching neighbor graph.
+# Two 10-bit lookups per coordinate leave room for the root's exclusive
+# endpoint in a signed 64-bit Morton interval. Child order is 4*x + 2*y + z.
+_MAX_LEVEL = 20
+_BITS = np.arange(10)
+_SPREAD = (((np.arange(1024)[:, None] >> _BITS) & 1) << (3 * _BITS)).sum(axis=1)
+_OCTANTS = np.indices((2, 2, 2)).reshape(3, 8).T
+IntArray = NDArray[np.int64]
+BoolArray = NDArray[np.bool_]
+PeriodicAxes = tuple[bool, bool, bool]
+OPEN: PeriodicAxes = (False, False, False)
+PERIODIC: PeriodicAxes = (True, True, True)
 
-    ``levels[i]`` and ``neighbor_lists[i]`` describe ``leaves[i]``.  Neighbor
-    lists contain leaf indices and include face-, edge-, and corner-touching
-    leaves.
+
+def _morton(indices: IntArray) -> IntArray:
+    xyz = _SPREAD[indices & 1023] | (_SPREAD[indices >> 10] << 30)
+    return (xyz[..., 0] << 2) | (xyz[..., 1] << 1) | xyz[..., 2]
+
+
+class TreeLevel:
+    """Morton-ordered cells, with a sparse hash from grid indices to rows.
+
+    A leaf row gives its global coefficient index; an internal row has -1.
+    The eight children of each internal row form one contiguous block in
+    the next level, in the same order as the internal rows here.
+    """
+
+    def __init__(self, indices: IntArray, leaf_ids: IntArray) -> None:
+        self.indices = indices
+        self.leaf_ids = leaf_ids
+        indices.setflags(write=False)
+        leaf_ids.setflags(write=False)
+        self._codes = _morton(indices)
+        # Pack collisions into contiguous buckets, not a dense 8**level grid.
+        self._size = 2 * len(indices) + 1
+        bucket = self._codes % self._size
+        self._rows = np.argsort(bucket)
+        counts = np.bincount(bucket, minlength=self._size)
+        self._offsets = np.concatenate(([0], np.cumsum(counts)))
+
+    def lookup(self, indices: IntArray) -> IntArray:
+        """Look up in-domain grid coordinates; -1 means a coarser leaf."""
+        codes = _morton(indices)
+        keys = codes.ravel()
+        bucket = keys % self._size
+        cursor = self._offsets[bucket]
+        end = self._offsets[bucket + 1]
+        result = np.full_like(keys, -1)
+        pending = np.flatnonzero(cursor < end)
+        while pending.size:
+            rows = self._rows[cursor[pending]]
+            match = self._codes[rows] == keys[pending]
+            result[pending[match]] = rows[match]
+            pending = pending[~match]
+            cursor[pending] += 1
+            pending = pending[cursor[pending] < end[pending]]
+        return result.reshape(codes.shape)
+
+
+@dataclass(frozen=True, eq=False)
+class AdaptiveTree:
+    """Complete cubic octree with face, edge and corner 2:1 balance.
+
+    Input rows are (level, integer xyz at that level). All leaf arrays are
+    stored in Morton order, including the physical centers and widths.
+    Periodic trees also enforce balance across the root's opposite sides.
     """
 
     root: LeafBox
-    leaves: tuple[LeafBox, ...]
-    levels: tuple[int, ...] = field(init=False)
-    max_level: int = field(init=False)
-    neighbor_lists: tuple[tuple[int, ...], ...] = field(init=False)
+    levels: IntArray
+    indices: IntArray
+    periodic: PeriodicAxes = OPEN
+    morton: IntArray = field(init=False)
+    widths: FloatArray = field(init=False)
+    centers: FloatArray = field(init=False)
+    layers: tuple[TreeLevel, ...] = field(init=False)
+    siblings: IntArray = field(init=False)
+    _fine: IntArray = field(init=False, repr=False)
+    _coarse: IntArray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, LeafBox):
             raise TypeError("root must be a LeafBox")
-        if not isinstance(self.leaves, tuple) or not self.leaves:
-            raise ValueError("leaves must be a nonempty tuple of LeafBox objects")
-        if any(not isinstance(leaf, LeafBox) for leaf in self.leaves):
-            raise TypeError("leaves must be a tuple of LeafBox objects")
+        if not (
+            isinstance(self.periodic, tuple)
+            and len(self.periodic) == 3
+            and all(type(axis) is bool for axis in self.periodic)
+        ):
+            raise TypeError("periodic must be a tuple of three booleans")
+        levels = require_array("levels", self.levels, np.int64, (None,))
+        indices = require_array("indices", self.indices, np.int64, (levels.size, 3))
+        if not levels.size or np.any((levels < 0) | (levels > _MAX_LEVEL)):
+            raise ValueError(f"expected nonempty leaf levels in [0, {_MAX_LEVEL}]")
+        if np.any((indices < 0) | (indices >= (1 << levels[:, None]))):
+            raise ValueError("leaf index lies outside root")
 
-        tolerance = 32.0 * np.finfo(np.float64).eps * max(
-            1.0, self.root.width, float(np.max(np.abs(self.root.center)))
-        )
-        root_lower = self.root.lower
-        root_upper = self.root.upper
-        levels: list[int] = []
-        lowers: list[FloatArray] = []
-
-        for leaf_index, leaf in enumerate(self.leaves):
-            ratio = self.root.width / leaf.width
-            level = int(np.rint(np.log2(ratio)))
-            if level < 0 or not np.isclose(
-                leaf.width, self.root.width / (2**level), rtol=0.0, atol=tolerance
-            ):
-                raise ValueError(f"leaves[{leaf_index}] width is not dyadic relative to root")
-
-            lower = leaf.lower
-            upper = leaf.upper
-            if np.any(lower < root_lower - tolerance) or np.any(upper > root_upper + tolerance):
-                raise ValueError(f"leaves[{leaf_index}] lies outside root")
-
-            offsets = (lower - root_lower) / leaf.width
-            if not np.allclose(offsets, np.rint(offsets), rtol=0.0, atol=tolerance / leaf.width):
-                raise ValueError(f"leaves[{leaf_index}] is not aligned to the dyadic root grid")
-
-            levels.append(level)
-            lowers.append(lower)
-
-        max_level = max(levels)
-        grid_scale = 2**max_level / self.root.width
-        grid_lowers = [
-            np.rint((lower - root_lower) * grid_scale).astype(np.int64)
-            for lower in lowers
-        ]
-        grid_uppers = [
-            lower + 2 ** (max_level - level)
-            for lower, level in zip(grid_lowers, levels, strict=True)
-        ]
-
-        neighbors: list[list[int]] = [[] for _ in self.leaves]
-        for left in range(len(self.leaves)):
-            for right in range(left + 1, len(self.leaves)):
-                overlap_lengths = np.minimum(
-                    grid_uppers[left], grid_uppers[right]
-                ) - np.maximum(
-                    grid_lowers[left], grid_lowers[right]
-                )
-                if np.all(overlap_lengths > 0):
-                    raise ValueError(f"leaves[{left}] and leaves[{right}] overlap in volume")
-                if np.all(overlap_lengths >= 0):
-                    if abs(levels[left] - levels[right]) > 1:
-                        raise ValueError(
-                            f"touching leaves[{left}] and leaves[{right}] violate 2:1 balance"
-                        )
-                    neighbors[left].append(right)
-                    neighbors[right].append(left)
-
-        represented_cells = sum(2 ** (3 * (max_level - level)) for level in levels)
-        if represented_cells != 2 ** (3 * max_level):
+        # Consecutive endpoints of the finest-grid Morton intervals check
+        # coverage and overlap in one pass.
+        spans = 1 << (3 * (_MAX_LEVEL - levels))
+        starts = _morton(indices) * spans
+        order = np.argsort(starts)
+        starts = starts[order]
+        stops = starts + spans[order]
+        if np.any(stops[:-1] > starts[1:]):
+            raise ValueError("leaves overlap in volume")
+        if (
+            starts[0] != 0
+            or stops[-1] != 1 << (3 * _MAX_LEVEL)
+            or np.any(stops[:-1] != starts[1:])
+        ):
             raise ValueError("leaves must form a complete partition of root")
 
-        object.__setattr__(self, "levels", tuple(levels))
-        object.__setattr__(self, "max_level", max_level)
-        object.__setattr__(self, "neighbor_lists", tuple(tuple(items) for items in neighbors))
+        levels, indices = levels[order], indices[order]
+        widths = self.root.width / (1 << levels)
+        centers = self.root.lower + (indices + 0.5) * widths[:, None]
+        for name, array in (
+            ("levels", levels),
+            ("indices", indices),
+            ("morton", starts),
+            ("widths", widths),
+            ("centers", centers),
+        ):
+            array.setflags(write=False)
+            object.__setattr__(self, name, array)
 
-    def candidate_leaves(self, target: FloatArray, cutoff: float) -> tuple[LeafBox, ...]:
-        """Select leaves whose minimum box distance to ``target`` is at most ``cutoff``."""
-        target = require_array("target", target, np.float64, (3,))
-        if type(cutoff) is not float or not np.isfinite(cutoff) or cutoff < 0.0:
-            raise ValueError("cutoff must be a non-negative finite float")
-        return tuple(leaf for leaf in self.leaves if leaf.distance_to(target) <= cutoff)
+        layers = []
+        siblings = []
+        for level in range(int(levels.max()) + 1):
+            # Only the first descendant starts at the cell's lower corner.
+            span = 1 << (3 * (_MAX_LEVEL - level))
+            first = np.flatnonzero((levels >= level) & (starts % span == 0))
+            cells = indices[first] >> (levels[first, None] - level)
+            leaf_ids = np.where(levels[first] == level, first, -1)
+            layers.append(TreeLevel(cells, leaf_ids))
+            if level:
+                blocks = leaf_ids.reshape(-1, 8)
+                siblings.append(blocks[np.all(blocks >= 0, axis=1)])
+        object.__setattr__(self, "layers", tuple(layers))
+        groups = np.concatenate(siblings) if siblings else np.empty((0, 8), dtype=np.int64)
+        groups.setflags(write=False)
+        object.__setattr__(self, "siblings", groups)
+        fine, coarse = self._balance_edges()
+        object.__setattr__(self, "_fine", fine)
+        object.__setattr__(self, "_coarse", coarse)
+
+    @classmethod
+    def uniform(cls, root: LeafBox, level: int, *, periodic: PeriodicAxes = OPEN) -> AdaptiveTree:
+        if type(level) is not int or not 0 <= level <= _MAX_LEVEL:
+            raise ValueError(f"level must be an integer in [0, {_MAX_LEVEL}]")
+        indices = np.indices((1 << level,) * 3).reshape(3, -1).T
+        return cls(root, np.full(len(indices), level), indices, periodic)
+
+    @property
+    def max_level(self) -> int:
+        return len(self.layers) - 1
+
+    def _balance_edges(self) -> tuple[IntArray, IntArray]:
+        # A fine leaf can touch only seven other parent-sized boxes: one
+        # outward choice per axis, in all nonempty combinations. A missing
+        # in-domain parent row means a level gap of at least two.
+        fine = [np.empty(0, dtype=np.int64)]
+        coarse = [np.empty(0, dtype=np.int64)]
+        for level in range(2, self.max_level + 1):
+            ids = self.layers[level].leaf_ids
+            ids = ids[ids >= 0]
+            cells = self.indices[ids, None, :]
+            peers = (cells >> 1) + (2 * (cells & 1) - 1) * _OCTANTS[1:]
+            owners = np.broadcast_to(ids[:, None], peers.shape[:2])
+            side = 1 << (level - 1)
+            np.remainder(peers, side, out=peers, where=self.periodic)
+            inside = np.all((peers >= 0) & (peers < side), axis=-1)
+            peers, owners = peers[inside], owners[inside]
+            parent = self.layers[level - 1]
+            rows = parent.lookup(peers)
+            if np.any(rows < 0):
+                raise ValueError("touching leaves violate 2:1 balance")
+            neighbors = parent.leaf_ids[rows]
+            touches = neighbors >= 0
+            fine.append(owners[touches])
+            coarse.append(neighbors[touches])
+        return np.concatenate(fine), np.concatenate(coarse)
+
+    def locate(self, points: FloatArray) -> IntArray:
+        """Return leaf ids; split planes belong to the upper cell."""
+        points = require_array("points", points, np.float64, (None, 3))
+        unit = (points - self.root.lower) / self.root.width
+        np.remainder(unit, 1.0, out=unit, where=self.periodic)
+        if np.any((unit < 0.0) | (unit > 1.0)):
+            raise ValueError("point lies outside root")
+        side = 1 << self.max_level
+        cells = np.minimum((unit * side).astype(np.int64), side - 1)
+        starts = _morton(cells) << (3 * (_MAX_LEVEL - self.max_level))
+        return np.searchsorted(self.morton, starts, side="right") - 1
+
+    def refine(self, marked: BoolArray, *, max_level: int) -> AdaptiveTree:
+        """Split marked leaves once, completing the minimal balance closure."""
+        if type(max_level) is not int or not self.max_level <= max_level <= _MAX_LEVEL:
+            raise ValueError(f"max_level must be in [{self.max_level}, {_MAX_LEVEL}]")
+        require_array("marked", marked, np.bool_, self.levels.shape)
+        split = marked & (self.levels < max_level)
+        if not np.any(split):
+            return self
+        # Only a coarser neighbor of a splitting leaf can become too coarse.
+        while True:
+            needed = self._coarse[split[self._fine] & ~split[self._coarse]]
+            if not needed.size:
+                break
+            split[needed] = True
+        children = 2 * self.indices[split, None, :] + _OCTANTS
+        return AdaptiveTree(
+            self.root,
+            np.concatenate((self.levels[~split], np.repeat(self.levels[split] + 1, 8))),
+            np.concatenate((self.indices[~split], children.reshape(-1, 3))),
+            self.periodic,
+        )
+
+    def coarsen(self, marked: BoolArray) -> AdaptiveTree:
+        """Merge complete marked sibling groups where 2:1 balance permits."""
+        require_array("marked", marked, np.bool_, self.levels.shape)
+        groups = self.siblings[np.all(marked[self.siblings], axis=1)]
+        merge = np.zeros_like(marked)
+        merge[groups] = True
+        # A rejected fine merge can in turn block a coarser one.
+        while True:
+            blocked = self._coarse[~merge[self._fine] & merge[self._coarse]]
+            if not blocked.size:
+                break
+            merge[blocked] = False
+            merge[groups] = np.all(merge[groups], axis=1)[:, None]
+        parents = groups[merge[groups[:, 0]], 0]
+        if not parents.size:
+            return self
+        return AdaptiveTree(
+            self.root,
+            np.concatenate((self.levels[~merge], self.levels[parents] - 1)),
+            np.concatenate((self.indices[~merge], self.indices[parents] >> 1)),
+            self.periodic,
+        )
+
+    def union(self, other: AdaptiveTree) -> AdaptiveTree:
+        """Return the common refinement, without any extra balance splits."""
+        if (
+            self.periodic != other.periodic
+            or self.root.width != other.root.width
+            or not np.array_equal(self.root.center, other.root.center)
+        ):
+            raise ValueError("union requires the same root and boundary conditions")
+        starts = np.union1d(self.morton, other.morton)
+        left = np.searchsorted(self.morton, starts, side="right") - 1
+        right = np.searchsorted(other.morton, starts, side="right") - 1
+        use_left = self.levels[left] >= other.levels[right]
+        return AdaptiveTree(
+            self.root,
+            np.maximum(self.levels[left], other.levels[right]),
+            np.where(use_left[:, None], self.indices[left], other.indices[right]),
+            self.periodic,
+        )

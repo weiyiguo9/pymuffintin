@@ -12,9 +12,9 @@ from numpy.typing import NDArray
 from pymuffintin.contracts import require_array
 from pymuffintin.tensor import contract
 
-from .density import LeafDensity
+from .density import LeafDensity, _density_partition
 from .dmk import FloatArray, _local_remainder_integral
-from .tree import AdaptiveTree, LeafBox
+from .tree import PERIODIC, AdaptiveTree, LeafBox
 
 
 @dataclass(frozen=True)
@@ -39,12 +39,9 @@ class PeriodicDmk:
     reciprocal_coefficients: NDArray[np.complex128] = field(init=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.root, LeafBox):
-            raise TypeError("root must be a LeafBox")
-        if not isinstance(self.densities, tuple) or not self.densities:
-            raise ValueError("densities must be a nonempty tuple of LeafDensity objects")
-        if any(not isinstance(density, LeafDensity) for density in self.densities):
-            raise TypeError("densities must be a tuple of LeafDensity objects")
+        tree, densities = _density_partition(self.root, self.densities, periodic=PERIODIC)
+        object.__setattr__(self, "tree", tree)
+        object.__setattr__(self, "densities", densities)
         if not np.isfinite(self.tolerance) or not 0.0 < self.tolerance < 1.0:
             raise ValueError("tolerance must lie strictly between zero and one")
         for name, value in (
@@ -54,7 +51,6 @@ class PeriodicDmk:
             if type(value) is not int or value <= 0:
                 raise ValueError(f"{name} must be a positive int")
 
-        tree = AdaptiveTree(self.root, tuple(density.box for density in self.densities))
         polynomial_order = max(max(density.coefficients.shape) for density in self.densities)
         if self.local_quadrature_order < polynomial_order:
             raise ValueError("local_quadrature_order must cover every Legendre coefficient")
@@ -93,7 +89,6 @@ class PeriodicDmk:
         reciprocal_coefficients = np.asarray(green * rho_hat, dtype=np.complex128)
         wave_numbers.setflags(write=False)
         reciprocal_coefficients.setflags(write=False)
-        object.__setattr__(self, "tree", tree)
         object.__setattr__(self, "ewald_alpha", alpha)
         object.__setattr__(self, "real_cutoff", sqrt(logarithm) / alpha)
         object.__setattr__(self, "reciprocal_order", reciprocal_order)

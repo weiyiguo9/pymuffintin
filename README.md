@@ -59,6 +59,21 @@ $k\,N_{\mathrm{orb}}^2 + i\,N_{\mathrm{orb}} + j$ used throughout.
 
 ## Continuous Coulomb DMK-lite
 
+`AdaptiveTree.uniform(root, level, periodic=...)` starts a cubic partition.
+For an existing partition, pass `AdaptiveTree(root, levels, indices, periodic=...)`
+with integer dyadic coordinates at each leaf's own level. Leaf arrays are
+Morton ordered. Each entry in `layers` indexes one level; `leaf_ids` maps
+its rows to leaf data or $-1$ for internal cells. Each internal cell owns
+eight consecutive rows in the next level, with the z bit varying fastest.
+
+`refine(mask, max_level=...)` splits marked leaves once and completes 2:1
+balance at faces, edges and corners. Both balance and `locate` wrap only
+the axes selected by the three booleans in `periodic` (all open by default).
+The ceiling is mandatory and the Morton representation supports levels 0–20.
+`coarsen(mask)` merges only complete marked sibling groups that preserve
+balance. `union(other)` takes the common refinement on the same root with
+the same boundary conditions. All masks index the current Morton order.
+
 `pymuffintin.coulomb.ContinuousDmk` applies the free-space `1/r` kernel to
 piecewise tensor-product Legendre densities on a complete, validated 2:1
 dyadic leaf partition. It uses the telescoping Coulomb split

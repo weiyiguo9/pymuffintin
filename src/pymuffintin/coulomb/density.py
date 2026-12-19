@@ -8,13 +8,39 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pymuffintin.contracts import require_array
-from pymuffintin.coulomb.tree import LeafBox
+from pymuffintin.coulomb.tree import AdaptiveTree, LeafBox, PeriodicAxes
 from pymuffintin.tensor import contract
 
 
 FloatArray = NDArray[np.float64]
 DensityArray = NDArray[np.float64] | NDArray[np.complex128]
 RadialKernel = Callable[[FloatArray], FloatArray]
+
+
+def _density_partition(
+    root: LeafBox, densities: tuple[LeafDensity, ...], *, periodic: PeriodicAxes
+) -> tuple[AdaptiveTree, tuple[LeafDensity, ...]]:
+    """Convert physical boxes to grid indices and align the data with the tree."""
+    if not isinstance(root, LeafBox):
+        raise TypeError("root must be a LeafBox")
+    if not isinstance(densities, tuple) or not densities:
+        raise ValueError("densities must be a nonempty tuple of LeafDensity objects")
+    if any(not isinstance(density, LeafDensity) for density in densities):
+        raise TypeError("densities must be a tuple of LeafDensity objects")
+    centers = np.asarray([density.box.center for density in densities])
+    widths = np.asarray([density.box.width for density in densities])
+    levels = np.rint(np.log2(root.width / widths)).astype(np.int64)
+    tolerance = 32 * np.finfo(np.float64).eps * max(
+        1.0, root.width, float(np.max(np.abs(root.center)))
+    )
+    if np.any(np.abs(widths - np.ldexp(root.width, -levels)) > tolerance):
+        raise ValueError("leaf width is not dyadic relative to root")
+    indices = np.rint((centers - root.lower) / widths[:, None] - 0.5).astype(np.int64)
+    if np.any(np.abs(root.lower + (indices + 0.5) * widths[:, None] - centers) > tolerance):
+        raise ValueError("leaf is not aligned to the dyadic root grid")
+    tree = AdaptiveTree(root, levels, indices, periodic)
+    order = np.argsort(tree.locate(centers))
+    return tree, tuple(densities[i] for i in order)
 
 
 @lru_cache(maxsize=None)
