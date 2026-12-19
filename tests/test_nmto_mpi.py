@@ -158,17 +158,23 @@ def test_nmto_fixed_blocks_share_readonly_source() -> None:
 
 
 @pytest.mark.parametrize(
-    ("route", "preparation"),
-    [("spherical-mt", "radial.prepare"), ("omt", "radial.reference")],
+    ("route", "shell_intervals", "preparation"),
+    [("spherical-mt", 0, "radial.prepare"), ("omt", 0, "radial.reference"),
+     ("omt", 3, "radial.reference")],
 )
 def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
-    route: str, preparation: str
+    route: str, shell_intervals: int, preparation: str
 ) -> None:
     MPI = _mpi()
     comm = MPI.COMM_WORLD
     scf_input, potential, core, projected = _hydrogen_iteration_input()
 
     scf_input.settings.reference_potential = route
+    if shell_intervals:
+        increment = potential.export_interstitial()["mt_mesh_increment"]
+        scf_input.potential_sphere_radii = scf_input.muffin_tin_radii * np.exp(
+            shell_intervals * increment
+        )
     phases = []
 
     def timing(phase, seconds):

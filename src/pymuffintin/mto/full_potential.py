@@ -366,8 +366,8 @@ def _shell_quadrature(
     """Return per-site shell quadratures ``(site, points, r^2 v_R weights)``.
 
     Each potential shell is integrated once over its home image with a
-    composite Gauss--Legendre rule between the tail knots, where the tail is
-    linear, times the sphere angular rule.  Bloch periodicity makes every
+    composite Gauss--Legendre rule between the quintic tail knots times
+    the sphere angular rule.  Bloch periodicity makes every
     periodic image of a shell contribute the same matrix element, and the
     integrand of sphere ``R`` is supported on its own shell only, so
     overlapping shells and penetrated hard spheres need no partition.

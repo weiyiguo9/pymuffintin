@@ -296,13 +296,12 @@ class PeriodicNmtoBasisEvaluator:
                     radial = self.radial_samples[(site, l)]
                     clipped = np.clip(radii, radial.mesh_radii[0], radial.mesh_radii[-1])
                     boundary = radial.boundary_values[:, None]
-                    difference_rows = radial.shell_interpolant(clipped)
+                    large_rows = radial.large_interpolant(clipped)
+                    difference_rows = large_rows - radial.continuation.evaluate(clipped)
                     small_rows = radial.small_interpolant(clipped)
                     tangential_phase = (
                         phase * radial.tangential_interpolant(clipped) / boundary
                     )[:, :, None]
-                    if include_shell_pieces:
-                        large_rows = radial.large_interpolant(clipped)
                     for local in local_channels:
                         column = site * len(self.channels) + local
                         angular_phase = phase * angular[:, local]

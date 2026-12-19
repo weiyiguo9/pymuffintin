@@ -160,8 +160,8 @@ def test_n1_constant_potential_has_positive_overlap_and_free_eigenvalue() -> Non
 def _free_shell_evaluator(shell_difference):
     """A free-space s-channel evaluator with an extended potential shell.
 
-    ``shell_difference(r)`` is added to ``u - u0`` on the shell; zero makes
-    the shell construction exactly equivalent to the hard-sphere one.
+    Add the same polynomial to u on both meshes, leaving the analytic
+    continuation unchanged. Only the extended basis includes it outside a.
     """
 
     from pymuffintin.mto.density import ScalarRadialSamples
@@ -198,21 +198,30 @@ def _free_shell_evaluator(shell_difference):
         ]
     )
     continuation = free_continuation(0, energies, hard, outer, mesh[count - 1 :], jets)
-    np.testing.assert_allclose(continuation.values, large[:, count - 1 :], rtol=1e-10, atol=1e-14)
-    shell_free = continuation.values - shell_difference(mesh[count - 1 :])[None, :]
+    np.testing.assert_allclose(
+        continuation.evaluate(mesh[count - 1 :]), large[:, count - 1 :], rtol=1e-10, atol=1e-14
+    )
 
     def radial(with_shell: bool) -> ScalarRadialSamples:
         stop = extended if with_shell else count
+        radius = mesh[stop - 1]
+        slope = np.array([
+            _regular_bessel_with_energy_derivative(0, energy, np.array([radius]))[1][0]
+            for energy in energies
+        ])
+        curvature = -2.0 * (slope / radius + energies * large[:, stop - 1])
         return ScalarRadialSamples(
             mesh_radii=mesh[:stop],
-            large=large[:, :stop],
+            large=large[:, :stop] + shell_difference(mesh[:stop]),
             small=np.zeros((2, stop)),
             boundary_values=continuation.boundary_values,
             inverse_mass=np.full((2, stop), 0.5),
             inverse_speed_of_light=0.0,
-            hard_radius=hard if with_shell else None,
-            shell_start=count - 1 if with_shell else None,
-            shell_free_large=shell_free if with_shell else None,
+            outer_derivatives=np.column_stack((
+                slope + shell_difference.deriv()(radius),
+                curvature + shell_difference.deriv(2)(radius),
+            )),
+            continuation=continuation if with_shell else None,
         )
 
     result = build_nmto(
@@ -250,7 +259,7 @@ def test_shell_augmentation_is_inert_for_a_free_well_and_adds_the_shell_differen
     from pymuffintin.mto.electrons import interpolate_nmto_basis
 
     plain, shelled, geometry, result, hard, outer, mesh, count, energies = _free_shell_evaluator(
-        lambda r: np.zeros_like(r)
+        np.polynomial.Polynomial([0.0])
     )
     center = geometry.sites[0]
     direction = np.array([0.6, 0.0, 0.8])
@@ -288,7 +297,7 @@ def test_shell_augmentation_is_inert_for_a_free_well_and_adds_the_shell_differen
     np.testing.assert_allclose(piece_large, expected, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(piece_small, 0.0, atol=1e-15)
 
-    bump = lambda r: 0.05 * (r - outer) ** 2
+    bump = 0.05 * np.polynomial.Polynomial.fromroots([hard, hard, outer, outer, outer])
     plain2, shelled2, *_ = _free_shell_evaluator(bump)
     large_plain2, _ = plain2.basis_values(points, 0)
     large_shell2, _, pieces2 = shelled2.basis_values_and_shell_pieces(points, 0)

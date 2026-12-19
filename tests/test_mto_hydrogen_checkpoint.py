@@ -10,9 +10,10 @@ from pymuffintin.mto import (
     build_kink_mesh,
     build_nmto,
     cluster_bloch_sum,
-    fit_omt,
+    fit_omt_shells,
     usw_matrices_with_energy_derivative,
 )
+from pymuffintin.mto._radial_spline import endpoint_derivatives
 
 
 LIBMUFFINTIN = Path(__file__).resolve().parents[2] / "libmuffintin"
@@ -39,29 +40,40 @@ def test_frozen_hydrogen_radial_omt_overlap_fractions_and_rms_trend() -> None:
     displacement = points - centers[0]
     displacement -= np.rint(displacement / 8.0) * 8.0
     distances = np.linalg.norm(displacement, axis=1)
-    values = np.zeros(len(points))
-    inside = distances <= mesh[-1]
-    values[inside] = np.interp(distances[inside], mesh, radial_potential)
+    hard_radius = 1.0
+    inside = distances <= hard_radius
+    interstitial_points = points[~inside]
+    sphere_points = points[inside]
+    derivatives = endpoint_derivatives(mesh, radial_potential, right=True)
+    pinned = np.array([[radial_potential[-1], *derivatives]])
 
     potential_radii = (3.2, 4.0, 4.8)
-    fits = tuple(
-        fit_omt(
-            points,
-            values,
-            np.ones(len(points)),
-            lattice,
-            centers,
-            np.array([radius]),
-            (np.linspace(0.0, radius, 5),),
+    # At fixed radius, adding knots gives nested spaces for the pinned tail.
+    # Changing the radius moves the outer endpoint constraints instead.
+    knot_sets = tuple(np.linspace(hard_radius, radius, 5) for radius in potential_radii)
+    refined_knots = np.linspace(hard_radius, potential_radii[-1], 17)
+    *fits, refined = (
+        fit_omt_shells(
+            lattice=lattice,
+            centers=centers,
+            hard_radii=np.array([hard_radius]),
+            potential_radii=knots[-1:],
+            shell_knots=(knots,),
+            hard_sphere_jets=pinned,
+            interstitial_points=interstitial_points,
+            interstitial_values=np.zeros(len(interstitial_points)),
+            interstitial_weights=np.ones(len(interstitial_points)),
+            sphere_points=sphere_points,
+            sphere_residuals=np.zeros(len(sphere_points)),
+            sphere_weights=np.ones(len(sphere_points)),
         )
-        for radius in potential_radii
+        for knots in (*knot_sets, refined_knots)
     )
     np.testing.assert_allclose(
         [fit.diagnostics.maximum_overlap_fraction for fit in fits],
         [-0.2, 0.0, 0.2],
     )
-    weighted_rms = np.array([fit.diagnostics.weighted_rms for fit in fits])
-    assert np.all(np.diff(weighted_rms) < 0.0)
+    assert refined.diagnostics.weighted_rms < fits[-1].diagnostics.weighted_rms
 
 
 def test_frozen_hydrogen_n2_s_nmto_agrees_with_gamma_lapw_within_2_millihartree() -> None:

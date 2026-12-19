@@ -9,6 +9,7 @@ from typing import Mapping, Sequence
 import numpy as np
 
 from ..contracts import FloatArray
+from ._radial_spline import endpoint_derivatives, radial_ode_derivatives
 from .density import ScalarRadialSamples
 from .full_potential import PotentialSamples, sample_potential_fields
 from .kink import BoundaryJets
@@ -357,7 +358,10 @@ def fit_omt_radial_wells(
         hard_radii=hard_radii,
         potential_radii=potential_radii,
         shell_knots=knots,
-        hard_sphere_values=np.asarray([values[-1] for values in samples.spherical]),
+        hard_sphere_jets=np.array([
+            [values[-1], *endpoint_derivatives(radii, values, right=True)]
+            for radii, values in zip(samples.radii, samples.spherical, strict=True)
+        ]),
         interstitial_points=samples.interstitial_points,
         interstitial_values=samples.interstitial_values,
         interstitial_weights=np.full(len(samples.interstitial_values), samples.volume_weight),
@@ -369,7 +373,10 @@ def fit_omt_radial_wells(
         sphere_weights=np.concatenate([samples.sphere_weights(site) for site in sites]),
     )
     wells = [
-        np.concatenate((interior, reference.constant + reference.shell_values[site][1:]))
+        np.concatenate((
+            interior,
+            reference.constant + reference.shell_potential(site, knots[site][1:]),
+        ))
         for site, interior in enumerate(samples.spherical)
     ]
     return reference, meshes, wells
@@ -428,13 +435,17 @@ def solve_nmto_radials(
     radials = {}
     by_site_l = {}
     continuations = {}
+    outer_slopes = [
+        0.0 if reference is not None and reference.has_shell(site)
+        else endpoint_derivatives(mesh, wells[site], right=True)[0]
+        for site, mesh in enumerate(meshes)
+    ]
     for pair, (site, l) in enumerate(pairs):
         start = pair * len(energies)
         stop = start + len(energies)
         span = slice(offsets[start], offsets[stop])
         data = boundary[start:stop]
         mesh = meshes[site]
-        shell_start = None
         free = None
         if reference is not None:
             shell_start = len(mesh) - len(reference.shell_knots[site])
@@ -453,9 +464,10 @@ def solve_nmto_radials(
             boundary_values=data[:, 0] if free is None else free.boundary_values,
             inverse_mass=inverse_mass[span].reshape(shape),
             inverse_speed_of_light=float(data[0, 6]),
-            hard_radius=None if free is None else float(hard_radii[site]),
-            shell_start=shell_start,
-            shell_free_large=None if free is None else free.values,
+            outer_derivatives=radial_ode_derivatives(
+                l, mesh[-1], energies, wells[site][-1], outer_slopes[site], data
+            ),
+            continuation=free,
         )
 
     columns = [(site, channel.l) for site in range(len(meshes)) for channel in channels]

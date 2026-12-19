@@ -252,9 +252,8 @@ functions through third radial derivative, and the minimum-norm fifth-energy
 constraint weights used for open structures.
 
 `omt` is the overlapping-muffin-tin (Andersen's OMTA, not "optimized")
-potential construction: `fit_omt` fits a periodic constant plus continuous
-radial hats and reports the potential-sphere overlap/error curve, and
-`fit_omt_shells` is the pinned-interior variant used by `run_nmto_scf`.
+potential construction. `fit_omt_shells` fits a periodic constant and
+overlapping quintic tails while keeping the spherical interiors fixed.
 `shell` extends the radial mesh into overlapping potential shells and
 back-extrapolates free waves to the hard spheres. `kink` consumes screened
 slopes and the exact radial boundary energy jets exported by `libmuffintin`,
@@ -333,15 +332,27 @@ choice, `interstitial-g0` for the earlier cell-normalized value, and
 
 | Dimension | `reference-potential = "spherical-mt"` (default) | `reference-potential = "omt"` |
 |---|---|---|
-| Reference potential | spherical average inside each hard sphere, interstitial mean $V_0$ outside | overlapping wells: the same spherical average inside the hard sphere $a$, a least-squares piecewise-linear tail on $a < r \le s$, and a least-squares constant $V_0$ |
+| Reference potential | spherical average inside each hard sphere, interstitial mean $V_0$ outside | overlapping wells: the same spherical average inside the hard sphere $a$, a constrained quintic tail on $a < r \le s$, and a least-squares constant $V_0$ |
 | Sphere radii | one radius `a` per site plays every role: USW hard sphere, kink sphere, augmentation partition, regional-field boundary | the same `a`, plus potential radii `s >= a` that may overlap |
 | Radial functions | native solve to `a`; kink jets at `a` | native solve of the well to `s`; free continuation `u0` back to `a` matching value and mass-weighted flux at `s`; kink jets from `u0` at `a` |
 | Augmentation | own active partial wave inside the own hard sphere, envelope elsewhere | additionally `(u-u0)/u0(a)` on every shell, additive across overlapping shells and into other hard spheres |
 | Full-potential matrix | direct quadrature of `V - V_ref` per orbital piece | the same, with `V - V0 - v_R` for every well piece wherever it lives; the `-v_R` shell terms use a per-site shell quadrature (Gauss--Legendre between the tail knots times the sphere angular rule) |
 | Envelope, kink matrix, NMTO order, Löwdin, density, Coulomb | periodic hard-sphere USW; unchanged | unchanged |
 
-With `s = a` the OMT recipe reproduces the default construction except for
-the reference constant. Requested potential radii are rounded up to the
+For each active shell, `hard_sphere_jets` supplies the spherical potential
+and its first two derivatives from the last five interior mesh points.
+The first and last three controls of the open quintic B-spline enforce
+
+```math
+v_R^{(j)}(a_R) = (V_{\mathrm{sph},R}-V_0)^{(j)}(a_R),\qquad
+v_R^{(j)}(s_R) = 0,\qquad j=0,1,2.
+```
+
+The remaining controls, one per interior knot, are fitted jointly with
+$V_0$. With no interior knots the tail is the unique quintic Hermite
+polynomial for that constant. The native radial solve and the shell
+quadrature use the same fitted spline. With $s=a$ there is no tail.
+Requested potential radii are rounded up to the
 next native exponential-mesh point so the tail knots are mesh points:
 
 ```toml
@@ -351,6 +362,21 @@ potential-radius-scale = 1.2      # s = 1.2 a for every site, or per species:
 [task.scf.nmto.potential-radii]
 C = 1.75                           # bohr, keyed by the site-id prefix
 ```
+
+One degree-five spline represents the large component $u$ from the first
+mesh point through $s$, with $a$ an interior knot for active shells.
+The origin uses one-sided five-point derivatives; the outer slope comes
+from the native boundary jet and the curvature from the radial equation.
+Shell augmentation subtracts the analytic free wave $u_0$ matched at $s$,
+not a second interpolant. Checkpoints identify this choice with
+`nmto.recipe.radial_interpolation` and the tail with `nmto.recipe.shell_fit`.
+
+For a second-order Schrödinger NMTO, the continuum $C^4$ matching argument
+requires an active shell. A step in the spherical reference at a shell-less
+boundary generally leaves only $C^1$ matching. For Koelling–Harmon, the
+mass-weighted flux match allows a slope change and the small-component
+density ends at the outer boundary. The numerical continuity probe tests
+only the density and its first two derivatives in the Schrödinger case.
 
 The reference Hamiltonian and overlap still come from the kink formalism,
 which treats each shell function as an exact solution of its own well. In
@@ -396,9 +422,9 @@ interstitial-volume errors for bcc (`N_R=51`, `a=0.8t`) and diamond
 (`N_R=159`, `a=0.8t`). This is a fixed-parameter Python oracle, not a Rust
 production density representation.
 
-The frozen-hydrogen OMT regression embeds the checkpoint's spherical radial
-potential on a fixed grid and checks the overlap fractions and decreasing
-weighted-RMS trend for potential-sphere radii 3.2, 4.0, and 4.8 Bohr. The
+The frozen-hydrogen OMT regression pins the checkpoint's spherical interior,
+checks overlap fractions at 3.2, 4.0 and 4.8 bohr, and checks that refining
+the nested tail knots at 4.8 bohr reduces the weighted RMS residual. The
 frozen-hydrogen NMTO/LAPW regression compares a second-order, s-channel NMTO at
 Gamma with the lowest Gamma LAPW eigenvalue exported from the same checkpoint
 using `g-cutoff = 5.0 Bohr^-1`; the two differ by less than 2 mHa. These are

@@ -10,11 +10,9 @@ The represented scalar field is
 
 ``g + sum_R f_R(|r-R|)``,
 
-where ``g`` is a constant and every radial function is expanded in continuous
-piecewise-linear hats.  The last radial knot is the potential-sphere radius
-and its value is fixed to zero, so the functions join continuously to zero
-outside their spheres.  Cartesian lengths are in Bohr and scalar potentials
-are in Hartree.
+where ``g`` is a fitted constant. Each well is pinned inside its hard sphere
+and has a quintic tail matching through the second derivative at both
+shell boundaries. Cartesian lengths are in Bohr and potentials in Hartree.
 """
 
 from __future__ import annotations
@@ -25,8 +23,10 @@ from typing import Sequence, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.interpolate import BSpline
 
 from ..tensor import contract, inv, lstsq, solve
+from ._radial_spline import shell_left_controls
 from .shell import sphere_images
 
 
@@ -45,24 +45,6 @@ class OmtFitDiagnostics:
     @property
     def maximum_overlap_fraction(self) -> float:
         return float(np.max(self.overlap_fractions))
-
-
-@dataclass(frozen=True)
-class OmtFit:
-    """A periodic constant-plus-radial-hats OMT representation."""
-
-    lattice: FloatArray
-    centers: FloatArray
-    potential_radii: FloatArray
-    radial_knots: tuple[FloatArray, ...]
-    constant: float
-    radial_coefficients: tuple[FloatArray, ...]
-    diagnostics: OmtFitDiagnostics
-
-    def evaluate(self, points: FloatArray) -> FloatArray:
-        """Evaluate the fitted potential at Cartesian ``points``."""
-
-        return evaluate_omt(self, points)
 
 
 def _nearest_image_distances(
@@ -167,58 +149,6 @@ def periodic_distances(
     return distances
 
 
-def radial_hat_matrix(distances: FloatArray, knots: FloatArray) -> FloatArray:
-    """Evaluate continuous linear radial hats with a fixed zero outer node.
-
-    ``knots`` must start at zero and end at the potential radius.  There are
-    ``len(knots)-1`` fitted hats: their nodal values correspond to every knot
-    except the final one, whose value is fixed to zero.
-    """
-
-    radii = np.asarray(distances, dtype=float)
-    nodes = np.asarray(knots, dtype=float)
-    if nodes.ndim != 1 or len(nodes) < 2 or nodes[0] != 0.0 or np.any(np.diff(nodes) <= 0.0):
-        raise ValueError("radial knots must be a strictly increasing 1D array starting at zero")
-    hats = np.zeros((*radii.shape, len(nodes) - 1), dtype=float)
-    inside = (radii >= 0.0) & (radii < nodes[-1])
-    interval = np.searchsorted(nodes, radii[inside], side="right") - 1
-    interval = np.minimum(interval, len(nodes) - 2)
-    fraction = (radii[inside] - nodes[interval]) / (
-        nodes[interval + 1] - nodes[interval]
-    )
-    inside_hats = np.zeros((int(np.count_nonzero(inside)), len(nodes) - 1))
-    rows = np.arange(len(interval))
-    inside_hats[rows, interval] = 1.0 - fraction
-    has_free_right_node = interval + 1 < len(nodes) - 1
-    inside_hats[rows[has_free_right_node], interval[has_free_right_node] + 1] = fraction[
-        has_free_right_node
-    ]
-    hats[inside] = inside_hats
-    return hats
-
-
-def omt_design_matrix(
-    points: FloatArray,
-    lattice: FloatArray,
-    centers: FloatArray,
-    potential_radii: FloatArray,
-    radial_knots: Sequence[FloatArray],
-) -> FloatArray:
-    """Build the constant-plus-periodic-radial-hats least-squares matrix."""
-
-    radii = np.asarray(potential_radii, dtype=float)
-    knots = tuple(np.asarray(site_knots, dtype=float) for site_knots in radial_knots)
-    if len(knots) != len(radii) or len(radii) != len(centers):
-        raise ValueError("centers, potential radii, and radial knot sets must have equal length")
-    for site, site_knots in enumerate(knots):
-        if site_knots[-1] != radii[site]:
-            raise ValueError("each final radial knot must equal its proper potential radius")
-    distances = periodic_distances(points, centers, lattice)
-    blocks = [np.ones((len(points), 1), dtype=float)]
-    blocks.extend(radial_hat_matrix(distances[:, site], knots[site]) for site in range(len(radii)))
-    return np.concatenate(blocks, axis=1)
-
-
 def overlap_fractions(
     lattice: FloatArray,
     centers: FloatArray,
@@ -252,71 +182,6 @@ def overlap_fractions(
     return result
 
 
-def fit_omt(
-    points: FloatArray,
-    values: FloatArray,
-    weights: FloatArray,
-    lattice: FloatArray,
-    centers: FloatArray,
-    potential_radii: FloatArray,
-    radial_knots: Sequence[FloatArray],
-) -> OmtFit:
-    """Fit a constant and radial hats by weighted least squares."""
-
-    sample_values = np.asarray(values, dtype=float)
-    sample_weights = np.asarray(weights, dtype=float)
-    design = omt_design_matrix(
-        points, lattice, centers, potential_radii, radial_knots
-    )
-    square_root_weights = np.sqrt(sample_weights)
-    weighted_design = design * square_root_weights[:, None]
-    weighted_values = sample_values * square_root_weights
-    coefficients = lstsq(weighted_design, weighted_values)
-    fitted = contract("pi,i->p", design, coefficients)
-    residual = fitted - sample_values
-    weighted_residual = residual * square_root_weights
-    knots = tuple(np.asarray(site_knots, dtype=float) for site_knots in radial_knots)
-    counts = tuple(len(site_knots) - 1 for site_knots in knots)
-    offsets = np.cumsum((1, *counts))
-    radial_coefficients = tuple(
-        coefficients[offsets[site] : offsets[site + 1]].copy()
-        for site in range(len(counts))
-    )
-    diagnostics = OmtFitDiagnostics(
-        weighted_residual_norm=float(np.linalg.norm(weighted_residual)),
-        weighted_rms=float(
-            np.sqrt(np.sum(weighted_residual * weighted_residual) / np.sum(sample_weights))
-        ),
-        maximum_absolute_residual=float(np.max(np.abs(residual))),
-        overlap_fractions=overlap_fractions(lattice, centers, potential_radii),
-    )
-    return OmtFit(
-        lattice=np.asarray(lattice, dtype=float),
-        centers=np.asarray(centers, dtype=float),
-        potential_radii=np.asarray(potential_radii, dtype=float),
-        radial_knots=knots,
-        constant=float(coefficients[0]),
-        radial_coefficients=radial_coefficients,
-        diagnostics=diagnostics,
-    )
-
-
-def evaluate_omt(fit: OmtFit, points: FloatArray) -> FloatArray:
-    """Evaluate ``fit`` at Cartesian ``points`` in its periodic cell."""
-
-    design = omt_design_matrix(
-        points,
-        fit.lattice,
-        fit.centers,
-        fit.potential_radii,
-        fit.radial_knots,
-    )
-    coefficients = np.concatenate(
-        (np.array([fit.constant]), *fit.radial_coefficients)
-    )
-    return contract("pi,i->p", design, coefficients)
-
-
 def nearest_neighbor_distance(lattice: FloatArray, centers: FloatArray) -> float:
     """Return the shortest exact periodic distance between any two sites or images."""
 
@@ -336,33 +201,6 @@ def nearest_neighbor_distance(lattice: FloatArray, centers: FloatArray) -> float
     return best
 
 
-def shell_hat_matrix(distances: FloatArray, knots: FloatArray) -> FloatArray:
-    """Evaluate nodal linear hats on the closed shell ``[knots[0], knots[-1]]``.
-
-    Unlike :func:`radial_hat_matrix`, every knot carries a column, including
-    both ends, and the hats vanish outside the shell.  A single knot has one
-    column that is zero everywhere.
-    """
-
-    radii = np.asarray(distances, dtype=float)
-    nodes = np.asarray(knots, dtype=float)
-    if nodes.ndim != 1 or len(nodes) < 1 or np.any(np.diff(nodes) <= 0.0):
-        raise ValueError("shell knots must be a strictly increasing 1D array")
-    hats = np.zeros((*radii.shape, len(nodes)), dtype=float)
-    if len(nodes) < 2:
-        return hats
-    inside = (radii >= nodes[0]) & (radii <= nodes[-1])
-    interval = np.searchsorted(nodes, radii[inside], side="right") - 1
-    interval = np.clip(interval, 0, len(nodes) - 2)
-    fraction = (radii[inside] - nodes[interval]) / (nodes[interval + 1] - nodes[interval])
-    inside_hats = np.zeros((int(np.count_nonzero(inside)), len(nodes)))
-    rows = np.arange(len(interval))
-    inside_hats[rows, interval] = 1.0 - fraction
-    inside_hats[rows, interval + 1] = fraction
-    hats[inside] = inside_hats
-    return hats
-
-
 @dataclass(frozen=True)
 class OmtShellReference:
     """An overlapping-muffin-tin reference with pinned interiors and fitted shells.
@@ -370,9 +208,9 @@ class OmtShellReference:
     The reference potential is ``constant + sum_R v_R(|r-R|)``.  Inside its
     hard sphere ``a_R`` every well is pinned to the exact spherical average
     of the full potential, ``v_R = V_sph,R - constant``; between ``a_R`` and
-    the potential radius ``s_R`` it is a continuous piecewise-linear tail on
-    ``shell_knots[R]`` that is continuous at ``a_R`` and vanishes at
-    ``s_R``.  Potential spheres may overlap; hard spheres may not.  Sites
+    the potential radius ``s_R`` it is a quintic B-spline matching the pinned
+    value, slope and curvature at ``a_R`` and zero through second order at
+    ``s_R``. Potential spheres may overlap; hard spheres may not. Sites
     with ``s_R == a_R`` have a single knot and no tail.
     """
 
@@ -381,26 +219,28 @@ class OmtShellReference:
     hard_radii: FloatArray
     potential_radii: FloatArray
     shell_knots: tuple[FloatArray, ...]
-    shell_values: tuple[FloatArray, ...]
+    shell_splines: tuple[BSpline | None, ...]
     constant: float
     diagnostics: OmtFitDiagnostics
 
     def has_shell(self, site: int) -> bool:
-        return len(self.shell_knots[site]) > 1
+        return self.shell_splines[site] is not None
 
     @property
     def has_any_shell(self) -> bool:
-        return any(self.has_shell(site) for site in range(len(self.shell_knots)))
+        return any(spline is not None for spline in self.shell_splines)
 
     def shell_potential(self, site: int, distances: FloatArray) -> FloatArray:
         """Return the tail ``v_R`` at distances from site ``R``; zero off the shell."""
 
         radii = np.asarray(distances, dtype=float)
-        if not self.has_shell(site):
-            return np.zeros_like(radii)
-        return np.interp(
-            radii, self.shell_knots[site], self.shell_values[site], left=0.0, right=0.0
-        )
+        values = np.zeros_like(radii)
+        spline = self.shell_splines[site]
+        if spline is not None:
+            knots = self.shell_knots[site]
+            inside = (radii >= knots[0]) & (radii <= knots[-1])
+            values[inside] = spline(radii[inside])
+        return values
 
     def tail_field(self, points: FloatArray) -> FloatArray:
         """Return ``constant + sum`` of all periodic tails at Cartesian points."""
@@ -425,7 +265,7 @@ def fit_omt_shells(
     hard_radii: FloatArray,
     potential_radii: FloatArray,
     shell_knots: Sequence[FloatArray],
-    hard_sphere_values: FloatArray,
+    hard_sphere_jets: FloatArray,
     interstitial_points: FloatArray,
     interstitial_values: FloatArray,
     interstitial_weights: FloatArray,
@@ -439,8 +279,10 @@ def fit_omt_shells(
     ``constant + sum tails``.  Optional sphere rows carry the residual
     ``V - V_sph`` of points inside hard spheres and compare it with the tails
     of *other* spheres penetrating there, so the whole cell enters with
-    volume weights.  ``hard_sphere_values`` are ``V_sph,R(a_R)``, which pin
-    the first knot of every tail to ``V_sph,R(a_R) - constant``.
+    volume weights. Rows of ``hard_sphere_jets`` contain the interior spherical
+    value, slope and curvature at each hard radius. The open quintic has
+    one free coefficient per interior knot, including none for a two-point
+    Hermite shell. A site with a single knot contributes no tail.
     """
 
     cell = np.asarray(lattice, dtype=float)
@@ -448,14 +290,22 @@ def fit_omt_shells(
     hard = np.asarray(hard_radii, dtype=float)
     outer = np.asarray(potential_radii, dtype=float)
     knots = tuple(np.asarray(site_knots, dtype=float) for site_knots in shell_knots)
-    pinned = np.asarray(hard_sphere_values, dtype=float)
-    if not (len(sites) == len(hard) == len(outer) == len(knots) == len(pinned)):
-        raise ValueError("centers, radii, shell knots, and pinned values must have equal length")
+    jets = np.asarray(hard_sphere_jets, dtype=float)
+    if not (len(sites) == len(hard) == len(outer) == len(knots)) or jets.shape != (len(sites), 3):
+        raise ValueError("each site requires two radii, shell knots and a three-entry jet")
+    knot_vectors = []
+    pinned = []
     for site, site_knots in enumerate(knots):
+        if site_knots.ndim != 1 or not len(site_knots) or np.any(np.diff(site_knots) <= 0):
+            raise ValueError("shell knots must be a strictly increasing 1D array")
         if abs(site_knots[0] - hard[site]) > 1.0e-12 * max(1.0, hard[site]) or abs(
             site_knots[-1] - outer[site]
         ) > 1.0e-12 * max(1.0, outer[site]):
             raise ValueError("shell knots must run from the hard radius to the potential radius")
+        knot_vectors.append(np.pad(site_knots, 5, mode="edge"))
+        pinned.append(
+            shell_left_controls(site_knots, jets[site]) if len(site_knots) > 1 else None
+        )
     free_counts = tuple(max(len(site_knots) - 2, 0) for site_knots in knots)
     offsets = np.cumsum((1, *free_counts))
 
@@ -474,35 +324,31 @@ def fit_omt_shells(
     design = np.zeros((len(rhs), int(offsets[-1])))
     design[:, 0] = np.concatenate(bases)
     for site, indices, displacements in sphere_images(all_points, cell, sites, hard, outer):
-        hats = shell_hat_matrix(np.linalg.norm(displacements, axis=1), knots[site])
-        np.subtract.at(rhs, indices, pinned[site] * hats[:, 0])
-        np.subtract.at(design, (indices, 0), hats[:, 0])
-        if free_counts[site]:
-            np.add.at(
-                design,
-                (indices, slice(int(offsets[site]), int(offsets[site + 1]))),
-                hats[:, 1:-1],
-            )
+        distances = np.linalg.norm(displacements, axis=1)
+        # The physical radii and the exponential mesh endpoints can differ
+        # by rounding, even after the shell membership test.
+        distances = np.clip(distances, knots[site][0], knots[site][-1])
+        basis = BSpline.design_matrix(distances, knot_vectors[site], k=5).toarray()
+        # The left controls are pinned minus V0. Accumulate every image,
+        # including repeated indices for overlapping images of one site.
+        np.subtract.at(rhs, indices, basis[:, :3] @ pinned[site])
+        np.subtract.at(design, (indices, 0), basis[:, :3].sum(axis=1))
+        columns = slice(offsets[site], offsets[site + 1])
+        np.add.at(design, (indices, columns), basis[:, 3:-3])
     # Native composite radial rules carry a few end-correction weights of
     # order -1e-17; a weighted least-squares problem needs nonnegative weights.
     all_weights = np.clip(all_weights, 0.0, None)
     square_root_weights = np.sqrt(all_weights)
     coefficients = lstsq(design * square_root_weights[:, None], rhs * square_root_weights)
     constant = float(coefficients[0])
-    shell_values = []
-    for site in range(len(sites)):
-        if len(knots[site]) < 2:
-            shell_values.append(np.zeros(1))
+    splines = []
+    for site, left in enumerate(pinned):
+        if left is None:
+            splines.append(None)
             continue
-        shell_values.append(
-            np.concatenate(
-                (
-                    [pinned[site] - constant],
-                    coefficients[int(offsets[site]) : int(offsets[site + 1])],
-                    [0.0],
-                )
-            )
-        )
+        free = coefficients[offsets[site] : offsets[site + 1]]
+        controls = np.concatenate((left - constant, free, np.zeros(3)))
+        splines.append(BSpline(knot_vectors[site], controls, k=5, extrapolate=False))
     residual = contract("pi,i->p", design, coefficients) - rhs
     weighted_residual = residual * square_root_weights
     diagnostics = OmtFitDiagnostics(
@@ -519,7 +365,7 @@ def fit_omt_shells(
         hard_radii=hard,
         potential_radii=outer,
         shell_knots=knots,
-        shell_values=tuple(shell_values),
+        shell_splines=tuple(splines),
         constant=constant,
         diagnostics=diagnostics,
     )

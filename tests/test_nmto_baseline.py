@@ -57,6 +57,8 @@ def continuity_probe(equation: str) -> tuple[np.ndarray, np.ndarray]:
     """Return one-sided density samples and outer-minus-inner jumps at a and s."""
     import libmuffintin as mt
 
+    from pymuffintin.mto._radial_spline import radial_ode_derivatives
+
     # The same physical well on both sides of a, with a C2 join to V0 = 0
     # at s. No least-squares fit or SCF noise enters this regularity probe.
     hard, outer = 1.0, 1.5
@@ -76,8 +78,9 @@ def continuity_probe(equation: str) -> tuple[np.ndarray, np.ndarray]:
     free = free_continuation(0, energies, hard, outer, mesh[shell_start:], jets[:, :6])
     radial = ScalarRadialSamples(
         mesh_radii=mesh, large=large, small=small, boundary_values=free.boundary_values,
-        inverse_mass=mass, inverse_speed_of_light=jets[0, 6], hard_radius=hard,
-        shell_start=shell_start, shell_free_large=free.values,
+        inverse_mass=mass, inverse_speed_of_light=jets[0, 6],
+        outer_derivatives=radial_ode_derivatives(0, outer, energies, 0.0, 0.0, jets),
+        continuation=free,
     )
     geometry = PeriodicUswGeometry(
         lattice=5.0 * np.eye(3), sites=np.array([[2.5, 2.5, 2.5]]),

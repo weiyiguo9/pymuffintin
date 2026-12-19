@@ -360,6 +360,8 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
     default = recipe_annotations(_diamond_input(_settings()))
     assert default["nmto.recipe.full_potential"] == "regional-fft"
     assert default["nmto.recipe.interstitial_projection"] == "raw"
+    assert default["nmto.recipe.radial_interpolation"] == "ode-clamped-quintic"
+    assert default["nmto.recipe.shell_fit"] == "none"
     assert default["nmto.recipe.reference_potential"] == "spherical-mt"
     assert default["nmto.recipe.reference_constant"] == "interstitial-mean"
     assert default["nmto.recipe.augmentation"] == "single-hard-sphere"
@@ -378,6 +380,7 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
     )
     assert omt["nmto.recipe.reference_potential"] == "omt-shells"
     assert omt["nmto.recipe.reference_constant"] == "least-squares"
+    assert omt["nmto.recipe.shell_fit"] == "c2-quintic"
     assert omt["nmto.recipe.augmentation"] == "single-hard-sphere+additive-shells"
     assert omt["nmto.recipe.potential_sphere_radii_bohr"] == "1.7,1.7"
     np.testing.assert_allclose(

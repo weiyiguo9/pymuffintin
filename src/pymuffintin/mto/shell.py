@@ -116,8 +116,8 @@ def sphere_images(
 class FreeContinuation:
     """Free continuation ``u0`` of one radial solution from ``s`` down to ``a``.
 
-    ``values`` has shape ``(n_energy, n_shell)`` on the shell mesh radii,
-    which run from the hard radius to the potential radius inclusive.  The
+    Each row of ``coefficients`` holds the regular and irregular amplitudes
+    for one energy. The mesh includes both hard and potential radii. The
     boundary arrays are ``u0(a)``, ``u0'(a)``, and their exact energy
     derivatives, one entry per energy.
     """
@@ -125,11 +125,22 @@ class FreeContinuation:
     hard_radius: float
     potential_radius: float
     radii: FloatArray
-    values: FloatArray
+    l: int
+    kinetic_energies: FloatArray
+    coefficients: FloatArray
     boundary_values: FloatArray
     boundary_radial: FloatArray
     boundary_energy: FloatArray
     boundary_energy_radial: FloatArray
+
+    def evaluate(self, radii: FloatArray) -> FloatArray:
+        """Evaluate the matched analytic waves, energy first, at shell radii."""
+        values = np.empty((len(self.kinetic_energies), len(radii)))
+        for node, energy in enumerate(self.kinetic_energies):
+            j, _, _, _, n, _, _, _ = _free_pair(self.l, float(energy), radii)
+            a, b = self.coefficients[node]
+            values[node] = a * j + b * n
+        return values
 
 
 def _free_pair(l: int, kinetic_energy: float, radii: FloatArray) -> tuple[FloatArray, ...]:
@@ -174,7 +185,7 @@ def free_continuation(
         radii[-1] - potential_radius
     ) > 1.0e-12 * max(1.0, potential_radius):
         raise ValueError("shell radii must run from the hard radius to the potential radius")
-    values = np.empty((len(energies), len(radii)))
+    amplitudes = np.empty((len(energies), 2))
     boundary = np.empty((len(energies), 4))
     edge = np.asarray([hard_radius, potential_radius])
     for index, energy in enumerate(energies):
@@ -192,13 +203,14 @@ def free_continuation(
             coefficients_e @ (j[0], n[0]) + coefficients @ (j_e[0], n_e[0]),
             coefficients_e @ (j_r[0], n_r[0]) + coefficients @ (j_re[0], n_re[0]),
         )
-        j_all, _, _, _, n_all, _, _, _ = _free_pair(l, float(energy), radii)
-        values[index] = coefficients[0] * j_all + coefficients[1] * n_all
+        amplitudes[index] = coefficients
     return FreeContinuation(
         hard_radius=float(hard_radius),
         potential_radius=float(potential_radius),
         radii=radii,
-        values=values,
+        l=l,
+        kinetic_energies=energies,
+        coefficients=amplitudes,
         boundary_values=boundary[:, 0],
         boundary_radial=boundary[:, 1],
         boundary_energy=boundary[:, 2],

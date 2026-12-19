@@ -3,7 +3,6 @@ from types import SimpleNamespace
 import numpy as np
 
 from pymuffintin.mto.density import (
-    ScalarRadialSamples,
     assemble_nmto_regional_density,
     build_density_symmetry_tables,
 )
@@ -37,14 +36,7 @@ def test_single_cell_bloch_usw_matches_cluster_evaluation_at_gamma() -> None:
 
 def test_constant_density_projects_to_periodic_g0_and_muffin_tin_monopole() -> None:
     density_value = 0.25
-    radial = ScalarRadialSamples(
-        mesh_radii=np.array([0.2, 0.8]),
-        large=np.ones((2, 2)),
-        small=np.zeros((2, 2)),
-        boundary_values=np.ones(2),
-        inverse_mass=np.full((2, 2), 0.5),
-        inverse_speed_of_light=0.0,
-    )
+    radial = SimpleNamespace(regional_radii=np.array([0.2, 0.8]))
 
     class Evaluator:
         direct_lattice = 4.0 * np.eye(3)

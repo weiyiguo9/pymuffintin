@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from types import ModuleType
 from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.interpolate import CubicSpline
+from scipy.interpolate import BSpline
 
 from ..tensor import contract
+from ._radial_spline import clamped_radial_spline
+from .shell import FreeContinuation
 from .usw import RealHarmonic, complex_spherical_harmonics
 
 if TYPE_CHECKING:
@@ -30,13 +32,11 @@ IntArray = NDArray[np.int64]
 class ScalarRadialSamples:
     """Energy-major large and small physical radial functions for one site/l.
 
-    ``boundary_values`` is the normalization applied to every sampled
-    function: natively ``u(a)`` at the hard-sphere radius.  When the mesh
-    extends into an overlapping potential shell, ``mesh_radii`` runs to the
-    potential radius, ``shell_start`` indexes the hard radius, and
-    ``shell_free_large`` holds the free continuation ``u0`` on
-    ``mesh_radii[shell_start:]``; the normalization is then ``u0(a)`` and
-    ``shell_interpolant`` interpolates ``u - u0`` on the shell.
+    The same quintic interpolates the large component throughout the well.
+    Its outer slope and curvature come from the native jet and radial ODE.
+    Normalization uses u(a) without a shell and the analytic continuation
+    u0(a) for an extended well. Only the hard-sphere mesh enters the
+    regional density representation.
     """
 
     mesh_radii: FloatArray
@@ -45,51 +45,36 @@ class ScalarRadialSamples:
     boundary_values: FloatArray
     inverse_mass: FloatArray
     inverse_speed_of_light: float
-    hard_radius: float | None = None
-    shell_start: int | None = None
-    shell_free_large: FloatArray | None = None
-    large_interpolant: CubicSpline = field(init=False, repr=False, compare=False)
-    small_interpolant: CubicSpline = field(init=False, repr=False, compare=False)
-    tangential_interpolant: CubicSpline = field(init=False, repr=False, compare=False)
-    shell_interpolant: CubicSpline | None = field(
-        init=False, repr=False, compare=False, default=None
-    )
+    outer_derivatives: InitVar[FloatArray]
+    continuation: FreeContinuation | None = None
+    large_interpolant: BSpline = field(init=False, repr=False, compare=False)
+    small_interpolant: BSpline = field(init=False, repr=False, compare=False)
+    tangential_interpolant: BSpline = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        for name, samples in (
-            ("large_interpolant", self.large),
-            ("small_interpolant", self.small),
-            (
-                "tangential_interpolant",
-                self.inverse_speed_of_light * self.large * self.inverse_mass / self.mesh_radii,
-            ),
-        ):
-            object.__setattr__(self, name, CubicSpline(self.mesh_radii, samples, axis=1))
-        if self.shell_free_large is None or self.shell_start is None:
-            return
-        shell_radii = self.mesh_radii[self.shell_start :]
-        free = np.asarray(self.shell_free_large, dtype=np.float64)
-        if free.shape != (self.large.shape[0], len(shell_radii)):
-            raise ValueError("shell_free_large must have shape (n_energy, n_shell)")
-        if len(shell_radii) < 2:
-            return
+    def __post_init__(self, outer_derivatives: FloatArray) -> None:
+        tangential = self.inverse_speed_of_light * self.large * self.inverse_mass / self.mesh_radii
         object.__setattr__(
-            self,
-            "shell_interpolant",
-            CubicSpline(shell_radii, self.large[:, self.shell_start :] - free, axis=1),
+            self, "large_interpolant",
+            clamped_radial_spline(self.mesh_radii, self.large, outer_derivatives),
+        )
+        object.__setattr__(
+            self, "small_interpolant", clamped_radial_spline(self.mesh_radii, self.small)
+        )
+        object.__setattr__(
+            self, "tangential_interpolant", clamped_radial_spline(self.mesh_radii, tangential)
         )
 
     @property
     def has_shell(self) -> bool:
-        return self.shell_interpolant is not None
+        return self.continuation is not None and len(self.continuation.radii) > 1
 
     @property
     def regional_radii(self) -> FloatArray:
-        """Return the native mesh radii up to the hard sphere, excluding any shell."""
-
-        if self.shell_start is None:
+        """Native mesh through the hard sphere, including the shared endpoint."""
+        if self.continuation is None:
             return self.mesh_radii
-        return self.mesh_radii[: self.shell_start + 1]
+        count = len(self.mesh_radii) - len(self.continuation.radii) + 1
+        return self.mesh_radii[:count]
 
 
 @dataclass(frozen=True)

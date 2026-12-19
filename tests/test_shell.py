@@ -54,7 +54,7 @@ def test_free_continuation_without_shell_returns_the_flux_bridged_native_jets(l,
         rtol=1e-11,
         atol=1e-12,
     )
-    np.testing.assert_allclose(continuation.values[:, 0], jets[:, 0], rtol=1e-12)
+    np.testing.assert_allclose(continuation.evaluate(np.array([radius]))[:, 0], jets[:, 0], rtol=1e-12)
 
 
 @pytest.mark.parametrize("l", [0, 1, 3])
@@ -70,7 +70,7 @@ def test_free_continuation_reproduces_a_free_regular_wave(l, kinetic) -> None:
     expected, expected_r, expected_e, expected_re = _regular_bessel_with_energy_derivative(
         l, kinetic, radii
     )
-    np.testing.assert_allclose(continuation.values[0], expected, rtol=1e-10, atol=1e-14)
+    np.testing.assert_allclose(continuation.evaluate(radii)[0], expected, rtol=1e-10, atol=1e-14)
     np.testing.assert_allclose(continuation.boundary_values[0], expected[0], rtol=1e-10)
     np.testing.assert_allclose(continuation.boundary_radial[0], expected_r[0], rtol=1e-10)
     np.testing.assert_allclose(continuation.boundary_energy[0], expected_e[0], rtol=1e-8, atol=1e-12)
