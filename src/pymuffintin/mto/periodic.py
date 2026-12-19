@@ -26,6 +26,7 @@ from .usw import (
     _regular_bessel_with_energy_derivative,
     _translation_channels,
     real_spherical_harmonics,
+    spherical_bessel,
 )
 
 FloatArray = NDArray[np.float64]
@@ -43,28 +44,6 @@ def _vectors_within(basis: FloatArray, shift: FloatArray, radius: float) -> Floa
     )
     vectors = integers @ basis + shift
     return vectors[np.linalg.norm(vectors, axis=1) <= radius]
-
-
-def _spherical_bessel(l: int, arguments: FloatArray) -> FloatArray:
-    """Standard spherical Bessel, using its series below the recurrence regime."""
-
-    result = np.empty_like(arguments)
-    zero = arguments == 0.0
-    result[zero] = 1.0 if l == 0 else 0.0
-    small = (arguments > 0.0) & (arguments < l + 1.0)
-    if np.any(small):
-        result[small], _ = _regular_bessel(l, 0.5, arguments[small])
-    large = arguments >= l + 1.0
-    x = arguments[large]
-    lower = np.sin(x) / x
-    if l == 0:
-        result[large] = lower
-        return result
-    current = (lower - np.cos(x)) / x
-    for degree in range(1, l):
-        lower, current = current, (2 * degree + 1) * current / x - lower
-    result[large] = current
-    return result
 
 
 def _angular_at_vectors(
@@ -135,7 +114,7 @@ class PeriodicUswGeometry:
                 index = site * count + local
                 form[:, index] = (
                     4.0 * pi * (-1j) ** channel.l * phase * angular[:, local]
-                    * _spherical_bessel(channel.l, distance * radius)
+                    * spherical_bessel(channel.l, distance * radius)
                 )
                 sphere = np.asarray([radius])
                 j, _, n = _radial_at_sphere(channel.l, self.reference_energy, sphere)

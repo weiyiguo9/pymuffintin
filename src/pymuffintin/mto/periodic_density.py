@@ -10,12 +10,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
-from math import factorial, pi, sqrt
 from typing import Mapping
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.special import spherical_in, spherical_jn
 
 from ..symmetry import SymmetryDataset
 from ..tensor import contract
@@ -24,95 +22,11 @@ from .electrons import NmtoBands, NmtoOccupations, interpolate_nmto_basis, nmto_
 from .nmto import NmtoResult
 from .periodic import PeriodicUswSample
 from .shell import sphere_images
-from .usw import RealHarmonic
+from .usw import RealHarmonic, free_radial_ratio, real_spherical_harmonics_with_gradients
 
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
-
-
-def _angular_values_and_gradients(
-    displacements: FloatArray, channels: tuple[RealHarmonic, ...]
-) -> tuple[FloatArray, FloatArray]:
-    """Return real harmonics and pole-safe Cartesian tangential gradients.
-
-    Homogeneous regular solid harmonics are differentiated as polynomials,
-    then their radial derivative is removed on the unit sphere.  At the
-    origin an arbitrary common direction represents the regular radial
-    limit; density contractions do not depend on that direction.
-    """
-
-    radii = np.linalg.norm(displacements, axis=1)
-    directions = np.zeros_like(displacements)
-    directions[:, 2] = 1.0
-    np.divide(displacements, radii[:, None], out=directions, where=radii[:, None] > 0.0)
-    x_plus_iy = directions[:, 0] + 1j * directions[:, 1]
-    z = directions[:, 2]
-    z_gradient = np.array([0.0, 0.0, 1.0])
-    xy_gradient = np.array([1.0, 1j, 0.0])
-    polynomials: dict[tuple[int, int], tuple[ComplexArray, ComplexArray]] = {}
-    maximum_l = max(channel.l for channel in channels)
-    for m in range(maximum_l + 1):
-        if m == 0:
-            value = np.ones(len(displacements), dtype=np.complex128)
-            gradient = np.zeros((len(displacements), 3), dtype=np.complex128)
-        else:
-            previous, previous_gradient = polynomials[(m - 1, m - 1)]
-            value = -(2 * m - 1) * x_plus_iy * previous
-            gradient = -(2 * m - 1) * (
-                x_plus_iy[:, None] * previous_gradient
-                + previous[:, None] * xy_gradient
-            )
-        polynomials[(m, m)] = value, gradient
-        for l in range(m + 1, maximum_l + 1):
-            previous, previous_gradient = polynomials[(l - 1, m)]
-            value = (2 * l - 1) * z * previous
-            gradient = (2 * l - 1) * (
-                z[:, None] * previous_gradient + previous[:, None] * z_gradient
-            )
-            if l > m + 1:
-                earlier, earlier_gradient = polynomials[(l - 2, m)]
-                value -= (l + m - 1) * earlier
-                gradient -= (l + m - 1) * (
-                    earlier_gradient + 2.0 * directions * earlier[:, None]
-                )
-            polynomials[(l, m)] = value / (l - m), gradient / (l - m)
-
-    values = np.empty((len(displacements), len(channels)))
-    gradients = np.empty((len(displacements), 3, len(channels)))
-    for column, channel in enumerate(channels):
-        l, m = channel.l, channel.m
-        normalization = sqrt(
-            (2 * l + 1) * factorial(l - abs(m)) / (4.0 * pi * factorial(l + abs(m)))
-        )
-        solid, solid_gradient = polynomials[(l, abs(m))]
-        angular = normalization * solid
-        angular_gradient = normalization * (
-            solid_gradient - l * directions * solid[:, None]
-        )
-        if m > 0:
-            factor = sqrt(2.0) * (-1) ** m
-            values[:, column] = factor * angular.real
-            gradients[:, :, column] = factor * angular_gradient.real
-        elif m < 0:
-            values[:, column] = -sqrt(2.0) * angular.imag
-            gradients[:, :, column] = -sqrt(2.0) * angular_gradient.imag
-        else:
-            values[:, column] = angular.real
-            gradients[:, :, column] = angular_gradient.real
-    return values, gradients
-
-
-def _free_radial_ratio(l: int, energy: float, radii: FloatArray, boundary: float) -> FloatArray:
-    """Regular free radial solution with unit value at the sphere boundary."""
-
-    if energy > 0.0:
-        wave_number = sqrt(2.0 * energy)
-        return spherical_jn(l, wave_number * radii) / spherical_jn(l, wave_number * boundary)
-    if energy < 0.0:
-        wave_number = sqrt(-2.0 * energy)
-        return spherical_in(l, wave_number * radii) / spherical_in(l, wave_number * boundary)
-    return (radii / boundary) ** l
 
 
 def nearest_sites(
@@ -120,39 +34,48 @@ def nearest_sites(
     direct_lattice: FloatArray,
     site_fractional: FloatArray,
     radii: FloatArray,
+    *,
+    nearest_center: bool = False,
 ) -> tuple[FloatArray, NDArray[np.int64]]:
     """Locate the unique containing hard sphere of each point, or ``-1``.
 
     Hard spheres must not overlap; the closest sphere whose radius contains
-    the point wins.  Displacements are Cartesian ``r - R - T``.
+    the point wins. With ``nearest_center``, the regional sampler instead
+    radius-tests only the closest center from the 27 adjacent images.
+    Displacements are Cartesian ``r - R - T``.
     """
 
     inverse_lattice = np.linalg.inv(direct_lattice)
     fractional = np.mod(points @ inverse_lattice, 1.0)
-    bounds = np.ceil(
-        np.max(radii) * np.linalg.norm(inverse_lattice, axis=0)
-    ).astype(int)
+    if nearest_center:
+        bounds = (1, 1, 1)
+        positions = site_fractional
+    else:
+        bounds = np.ceil(np.max(radii) * np.linalg.norm(inverse_lattice, axis=0)).astype(int)
+        positions = np.mod(site_fractional, 1.0)
     translations = np.asarray(
         tuple(product(*(range(-bound, bound + 1) for bound in bounds))), dtype=float
     )
     best_distance = np.full(len(points), np.inf)
     best_displacement = np.zeros_like(points)
     best_site = np.full(len(points), -1, dtype=np.int64)
-    for site, position in enumerate(site_fractional):
+    rows = np.arange(len(points))
+    for site, position in enumerate(positions):
         candidates = (
-            fractional[:, None, :] - np.mod(position, 1.0)[None, None, :]
+            fractional[:, None, :] - position[None, None, :]
             - translations[None, :, :]
         ) @ direct_lattice
         distances = np.linalg.norm(candidates, axis=2)
         images = np.argmin(distances, axis=1)
-        rows = np.arange(len(points))
         site_distances = distances[rows, images]
-        replace = (site_distances <= radii[site]) & (
-            site_distances < best_distance
-        )
+        replace = site_distances < best_distance
+        if not nearest_center:
+            replace &= site_distances <= radii[site]
         best_distance[replace] = site_distances[replace]
         best_displacement[replace] = candidates[rows[replace], images[replace]]
         best_site[replace] = site
+    if nearest_center:
+        best_site[best_distance > radii[best_site]] = -1
     return best_displacement, best_site
 
 
@@ -258,7 +181,9 @@ class PeriodicNmtoBasisEvaluator:
             (len(samples), len(sample_points), 4, large_nodes.shape[-1]),
             dtype=np.complex128,
         )
-        displacements, sphere_sites = self._nearest_sites(sample_points)
+        displacements, sphere_sites = nearest_sites(
+            sample_points, self.direct_lattice, self.site_fractional, self.muffin_tin_radii
+        )
         site_cartesian = self.site_fractional @ self.direct_lattice
         for site in range(len(self.site_fractional)):
             selected = sphere_sites == site
@@ -266,7 +191,9 @@ class PeriodicNmtoBasisEvaluator:
                 continue
             local_displacements = displacements[selected]
             radii = np.linalg.norm(local_displacements, axis=1)
-            angular, angular_gradients = _angular_values_and_gradients(local_displacements, self.channels)
+            angular, angular_gradients = real_spherical_harmonics_with_gradients(
+                local_displacements, self.channels
+            )
             image_translations = sample_points[selected] - local_displacements - site_cartesian[site]
             phase = np.exp(1j * (image_translations @ self.k_cartesian[k_index]))
             for local, channel in enumerate(self.channels):
@@ -286,7 +213,7 @@ class PeriodicNmtoBasisEvaluator:
                     if channel.l != 1:
                         atomic_small[radii == 0.0] = 0.0
                         tangential[radii == 0.0] = 0.0
-                    regular = _free_radial_ratio(
+                    regular = free_radial_ratio(
                         channel.l, float(energy), radii, float(self.muffin_tin_radii[site])
                     )
                     large_nodes[node, selected, column] += phase * angular[:, local] * (atomic_large - regular)
@@ -308,7 +235,7 @@ class PeriodicNmtoBasisEvaluator:
                 if not self.radial_samples[(site, self.channels[0].l)].has_shell:
                     continue
                 radii = np.linalg.norm(shell_displacements, axis=1)
-                angular, angular_gradients = _angular_values_and_gradients(
+                angular, angular_gradients = real_spherical_harmonics_with_gradients(
                     shell_displacements, self.channels
                 )
                 image_translations = (
@@ -361,13 +288,3 @@ class PeriodicNmtoBasisEvaluator:
             for site, indices, radii, piece_large, piece_small in shell_nodes
         )
         return large, small, pieces
-
-    def _nearest_sites(self, points: FloatArray) -> tuple[FloatArray, NDArray[np.int64]]:
-        """Locate the containing hard sphere in the periodic primitive cell."""
-
-        return nearest_sites(
-            np.asarray(points, dtype=np.float64),
-            self.direct_lattice,
-            self.site_fractional,
-            self.muffin_tin_radii,
-        )

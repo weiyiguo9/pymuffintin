@@ -12,12 +12,16 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
 
-from ..regional import _complex_spherical_harmonics
 from ..symmetry import SymmetryDataset
 from ..tensor import contract
 from .electrons import NmtoBands, NmtoOccupations, interpolate_nmto_basis, nmto_density_matrices
 from .nmto import NmtoResult
-from .usw import RealHarmonic, evaluate_folded_usw, real_spherical_harmonics
+from .usw import (
+    RealHarmonic,
+    complex_spherical_harmonics,
+    evaluate_folded_usw,
+    real_spherical_harmonics,
+)
 
 if TYPE_CHECKING:
     from .parallel import NmtoParallel
@@ -379,7 +383,7 @@ def _project_muffin_tin_density(
         ]
     )
     weights = np.repeat(theta_weights, phi_count) * (2.0 * np.pi / phi_count)
-    harmonics = _complex_spherical_harmonics(directions, density_channels)
+    harmonics = complex_spherical_harmonics(directions, density_channels)
     labels = []
     offsets = [0]
     site_points = []
@@ -513,7 +517,7 @@ def _symmetrize_muffin_tins(
                     axis=1,
                 )
             source_directions = directions @ np.linalg.inv(cartesian_rotation)
-            source_harmonics = _complex_spherical_harmonics(
+            source_harmonics = complex_spherical_harmonics(
                 source_directions, channels
             )
             averaged += source_coefficients @ source_harmonics.T

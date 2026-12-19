@@ -17,15 +17,15 @@ from typing import TYPE_CHECKING, Mapping
 import numpy as np
 from numpy.typing import NDArray
 
-from ..regional import _complex_spherical_harmonics
 from ..tensor import contract
 from .omt import OmtShellReference
-from .periodic_density import (
-    PeriodicNmtoBasisEvaluator,
-    _angular_values_and_gradients,
-    nearest_sites,
+from .periodic_density import PeriodicNmtoBasisEvaluator, nearest_sites
+from .usw import (
+    RealHarmonic,
+    complex_spherical_harmonics,
+    real_spherical_harmonics,
+    real_spherical_harmonics_with_gradients,
 )
-from .usw import RealHarmonic, real_spherical_harmonics
 
 if TYPE_CHECKING:
     from .parallel import NmtoParallel
@@ -120,7 +120,9 @@ def sample_potential_fields(
         ]
     )
     angular_weights = np.repeat(theta_weights, phi_count) * (2.0 * pi / phi_count)
-    active_angular, active_gradients = _angular_values_and_gradients(directions, channels)
+    active_angular, active_gradients = real_spherical_harmonics_with_gradients(
+        directions, channels
+    )
     site_centers = site_fractional @ direct_lattice
     radii_by_site = []
     radial_weights_by_site = []
@@ -137,7 +139,7 @@ def sample_potential_fields(
         )
         convention = str(potential_export["angular_basis"])
         if convention == "complex-condon-shortley":
-            harmonics = _complex_spherical_harmonics(directions, site_channels)
+            harmonics = complex_spherical_harmonics(directions, site_channels)
         elif convention == "real-tesseral-condon-shortley":
             harmonics = real_spherical_harmonics(directions, site_channels)
         else:

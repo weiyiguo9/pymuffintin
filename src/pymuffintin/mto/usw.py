@@ -22,15 +22,22 @@ fast index in all matrices.
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import product
 from math import factorial, pi, sqrt
-from typing import Sequence
+from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.special import spherical_in, spherical_jn
 
 from ..tensor import contract, solve
+
+
+FloatArray = NDArray[np.float64]
+ComplexArray = NDArray[np.complex128]
 
 
 @dataclass(frozen=True, order=True)
@@ -69,58 +76,142 @@ def _double_factorial(n: int) -> int:
     return value
 
 
-def _associated_legendre(l: int, m: int, x: NDArray[np.float64]) -> NDArray[np.float64]:
-    p_mm = np.ones_like(x)
-    root = np.sqrt(np.maximum(0.0, 1.0 - x * x))
-    for order in range(1, m + 1):
-        p_mm *= -(2 * order - 1) * root
-    if l == m:
-        return p_mm
-    p_m1m = (2 * m + 1) * x * p_mm
-    if l == m + 1:
-        return p_m1m
-    p_lm2 = p_mm
-    p_lm1 = p_m1m
-    for degree in range(m + 2, l + 1):
-        p_lm = (
-            (2 * degree - 1) * x * p_lm1 - (degree + m - 1) * p_lm2
-        ) / (degree - m)
-        p_lm2, p_lm1 = p_lm1, p_lm
-    return p_lm1
+def _unit_directions(displacements: FloatArray) -> FloatArray:
+    """Use +z for the regular radial limit at a sphere center."""
+    radii = np.linalg.norm(displacements, axis=1, keepdims=True)
+    unit = np.zeros_like(displacements, dtype=float)
+    unit[:, 2] = 1.0
+    return np.divide(displacements, radii, out=unit, where=radii != 0.0)
+
+
+def _harmonic_components(
+    unit: FloatArray,
+    channels: Sequence[RealHarmonic],
+    *,
+    with_gradients: bool = False,
+) -> Iterator[tuple[int, ComplexArray, ComplexArray | None]]:
+    """Yield the normalized complex harmonic for each channel's absolute order.
+
+    Evaluate regular solid harmonics on the unit sphere. Project their
+    Cartesian gradients onto the tangent plane.
+    """
+
+    x_plus_iy = unit[:, 0] + 1j * unit[:, 1]
+    z = unit[:, 2]
+    z_gradient = np.array([0.0, 0.0, 1.0])
+    xy_gradient = np.array([1.0, 1j, 0.0])
+    columns: dict[int, dict[int, list[int]]] = {}
+    for column, channel in enumerate(channels):
+        if abs(channel.m) > channel.l:
+            raise ValueError(f"invalid spherical harmonic {channel}")
+        columns.setdefault(abs(channel.m), {}).setdefault(channel.l, []).append(column)
+
+    diagonal = np.ones(len(unit), dtype=np.complex128)
+    diagonal_gradient = np.zeros((len(unit), 3), dtype=np.complex128) if with_gradients else None
+    for m in range(max(columns, default=-1) + 1):
+        if m > 0:
+            factor = -(2 * m - 1)
+            if diagonal_gradient is not None:
+                diagonal_gradient = factor * (
+                    x_plus_iy[:, None] * diagonal_gradient + diagonal[:, None] * xy_gradient
+                )
+            diagonal = factor * x_plus_iy * diagonal
+        if m not in columns:
+            continue
+        solid = diagonal
+        solid_gradient = diagonal_gradient
+        earlier = diagonal
+        earlier_gradient = diagonal_gradient
+        for l in range(m, max(columns[m]) + 1):
+            if l > m:
+                value = (2 * l - 1) * z * solid
+                gradient = None
+                if solid_gradient is not None:
+                    gradient = (2 * l - 1) * (
+                        z[:, None] * solid_gradient + solid[:, None] * z_gradient
+                    )
+                if l > m + 1:
+                    value -= (l + m - 1) * earlier
+                    if gradient is not None:
+                        gradient -= (l + m - 1) * (
+                            cast(ComplexArray, earlier_gradient) + 2.0 * unit * earlier[:, None]
+                        )
+                earlier, solid = solid, value / (l - m)
+                earlier_gradient, solid_gradient = solid_gradient, (
+                    gradient / (l - m) if gradient is not None else None
+                )
+            if l in columns[m]:
+                norm = sqrt((2 * l + 1) * factorial(l - m) / (4.0 * pi * factorial(l + m)))
+                angular = norm * solid
+                tangential = (
+                    norm * (solid_gradient - l * unit * solid[:, None])
+                    if solid_gradient is not None else None
+                )
+                for column in columns[m][l]:
+                    yield column, angular, tangential
+
+
+def _real_harmonic_component(values: ComplexArray, m: int) -> FloatArray:
+    if m > 0:
+        return sqrt(2.0) * (-1) ** m * values.real
+    if m < 0:
+        return -sqrt(2.0) * values.imag
+    return values.real
 
 
 def real_spherical_harmonics(
-    directions: NDArray[np.float64], channels: Sequence[RealHarmonic]
-) -> NDArray[np.float64]:
-    """Evaluate normalized real harmonics for unit ``directions``.
+    directions: FloatArray, channels: Sequence[RealHarmonic]
+) -> FloatArray:
+    """Return real tesseral harmonics with shape ``(point, channel)``."""
 
-    Returns an array with shape ``(n_direction, n_channel)``.
+    values = np.empty((len(directions), len(channels)))
+    xyz = np.asarray(directions, dtype=float)
+    unit = xyz / np.linalg.norm(xyz, axis=1, keepdims=True)
+    for column, angular, _ in _harmonic_components(unit, channels):
+        values[:, column] = _real_harmonic_component(angular, channels[column].m)
+    return values
+
+
+def real_spherical_harmonics_with_gradients(
+    directions: FloatArray, channels: Sequence[RealHarmonic]
+) -> tuple[FloatArray, FloatArray]:
+    """Return real tesseral harmonics and unit-sphere Cartesian gradients.
+
+    The shapes are ``(point, channel)`` and ``(point, 3, channel)``.
     """
 
-    xyz = np.asarray(directions, dtype=float)
-    radius = np.linalg.norm(xyz, axis=1)
-    unit = xyz / radius[:, None]
-    cos_theta = unit[:, 2]
-    phi = np.arctan2(unit[:, 1], unit[:, 0])
-    values = np.empty((len(unit), len(channels)), dtype=float)
-    for column, channel in enumerate(channels):
-        l = channel.l
-        m = channel.m
-        abs_m = abs(m)
-        norm = sqrt(
-            (2 * l + 1)
-            / (4 * pi)
-            * factorial(l - abs_m)
-            / factorial(l + abs_m)
-        )
-        base = norm * _associated_legendre(l, abs_m, cos_theta)
-        if m == 0:
-            values[:, column] = base
-        elif m > 0:
-            values[:, column] = sqrt(2.0) * ((-1) ** m) * base * np.cos(m * phi)
-        else:
-            values[:, column] = -sqrt(2.0) * base * np.sin(abs_m * phi)
+    values = np.empty((len(directions), len(channels)))
+    gradients = np.empty((len(directions), 3, len(channels)))
+    unit = _unit_directions(directions)
+    for column, angular, gradient in _harmonic_components(unit, channels, with_gradients=True):
+        m = channels[column].m
+        values[:, column] = _real_harmonic_component(angular, m)
+        gradients[:, :, column] = _real_harmonic_component(cast(ComplexArray, gradient), m)
+    return values, gradients
+
+
+def complex_spherical_harmonics(
+    directions: FloatArray, channels: Sequence[RealHarmonic]
+) -> ComplexArray:
+    """Return Condon–Shortley harmonics with shape ``(point, channel)``."""
+
+    values = np.empty((len(directions), len(channels)), dtype=np.complex128)
+    for column, angular, _ in _harmonic_components(_unit_directions(directions), channels):
+        m = channels[column].m
+        values[:, column] = angular if m >= 0 else (-1) ** abs(m) * angular.conj()
     return values
+
+
+def free_radial_ratio(l: int, energy: float, radii: FloatArray, boundary: float) -> FloatArray:
+    """Regular free radial solution with unit value at the sphere boundary."""
+
+    if energy > 0.0:
+        wave_number = sqrt(2.0 * energy)
+        return spherical_jn(l, wave_number * radii) / spherical_jn(l, wave_number * boundary)
+    if energy < 0.0:
+        wave_number = sqrt(-2.0 * energy)
+        return spherical_in(l, wave_number * radii) / spherical_in(l, wave_number * boundary)
+    return (radii / boundary) ** l
 
 
 def _regular_bessel(
@@ -141,6 +232,28 @@ def _regular_bessel(
         if np.max(np.abs(term)) <= 2e-16 * max(1.0, float(np.max(np.abs(value)))):
             break
     return value, derivative
+
+
+def spherical_bessel(l: int, arguments: FloatArray) -> FloatArray:
+    """Standard spherical Bessel for periodic reciprocal form factors."""
+
+    result = np.empty_like(arguments)
+    zero = arguments == 0.0
+    result[zero] = 1.0 if l == 0 else 0.0
+    small = (arguments > 0.0) & (arguments < l + 1.0)
+    if np.any(small):
+        result[small], _ = _regular_bessel(l, 0.5, arguments[small])
+    large = arguments >= l + 1.0
+    x = arguments[large]
+    lower = np.sin(x) / x
+    if l == 0:
+        result[large] = lower
+        return result
+    current = (lower - np.cos(x)) / x
+    for degree in range(1, l):
+        lower, current = current, (2 * degree + 1) * current / x - lower
+    result[large] = current
+    return result
 
 
 def _regular_bessel_with_energy_derivative(
@@ -309,8 +422,9 @@ def _translation_channels(l_max: int) -> tuple[RealHarmonic, ...]:
     return tuple(RealHarmonic(l, m) for l in range(2 * l_max + 1) for m in range(-l, l + 1))
 
 
+@lru_cache(maxsize=8)
 def _real_gaunt(
-    channels: Sequence[RealHarmonic], translations: Sequence[RealHarmonic]
+    channels: tuple[RealHarmonic, ...], translations: tuple[RealHarmonic, ...]
 ) -> NDArray[np.float64]:
     l_max = max(channel.l for channel in translations)
     x, theta_weights = np.polynomial.legendre.leggauss(2 * l_max + 2)
@@ -328,7 +442,9 @@ def _real_gaunt(
     weights = np.repeat(theta_weights, n_phi) * (2 * pi / n_phi)
     angular = real_spherical_harmonics(directions, channels)
     translated = real_spherical_harmonics(directions, translations)
-    return contract("qa,qb,qc,q->abc", angular, angular, translated, weights)
+    table = contract("qa,qb,qc,q->abc", angular, angular, translated, weights)
+    table.setflags(write=False)
+    return table
 
 
 def bare_structure_matrix(
@@ -366,7 +482,7 @@ def bare_structure_matrix(
     distance = np.linalg.norm(displacement, axis=1)
     translation_channels = _translation_channels(max(channel.l for channel in channels))
     translated = real_spherical_harmonics(displacement, translation_channels)
-    gaunt = _real_gaunt(channels, translation_channels)
+    gaunt = _real_gaunt(tuple(channels), translation_channels)
     kernel = np.zeros_like(gaunt)
     for a, row_channel in enumerate(channels):
         for b, column_channel in enumerate(channels):
@@ -432,7 +548,7 @@ def _bare_structure_matrix_with_energy_derivative(
     distance = np.linalg.norm(displacement, axis=1)
     translation_channels = _translation_channels(max(channel.l for channel in channels))
     angular = real_spherical_harmonics(displacement, translation_channels)
-    gaunt = _real_gaunt(channels, translation_channels)
+    gaunt = _real_gaunt(tuple(channels), translation_channels)
     kernel = np.zeros_like(gaunt)
     kernel_energy = np.zeros_like(gaunt)
     for a, row_channel in enumerate(channels):

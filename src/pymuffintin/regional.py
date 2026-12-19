@@ -9,70 +9,18 @@ no new density representation is introduced here.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import product
-from math import factorial, pi, sqrt
+from math import pi
 from typing import Mapping
 
 import numpy as np
 from numpy.typing import NDArray
 
-from .mto.usw import RealHarmonic, real_spherical_harmonics
+from .mto.periodic_density import nearest_sites
+from .mto.usw import RealHarmonic, complex_spherical_harmonics, real_spherical_harmonics
 
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
-
-
-def _associated_legendre(l: int, m: int, x: FloatArray) -> FloatArray:
-    value = np.ones_like(x)
-    root = np.sqrt(np.maximum(0.0, 1.0 - x * x))
-    for order in range(1, m + 1):
-        value *= -(2 * order - 1) * root
-    if l == m:
-        return value
-    next_value = (2 * m + 1) * x * value
-    if l == m + 1:
-        return next_value
-    previous = value
-    current = next_value
-    for degree in range(m + 2, l + 1):
-        following = (
-            (2 * degree - 1) * x * current - (degree + m - 1) * previous
-        ) / (degree - m)
-        previous, current = current, following
-    return current
-
-
-def _complex_spherical_harmonics(
-    directions: FloatArray, channels: tuple[RealHarmonic, ...]
-) -> ComplexArray:
-    radius = np.linalg.norm(directions, axis=1)
-    unit = np.zeros_like(directions)
-    nonzero = radius > 0.0
-    unit[nonzero] = directions[nonzero] / radius[nonzero, None]
-    unit[~nonzero, 2] = 1.0
-    cos_theta = unit[:, 2]
-    phi = np.arctan2(unit[:, 1], unit[:, 0])
-    values = np.empty((len(unit), len(channels)), dtype=np.complex128)
-    for column, channel in enumerate(channels):
-        l = channel.l
-        m = channel.m
-        absolute_m = abs(m)
-        norm = sqrt(
-            (2 * l + 1)
-            / (4 * pi)
-            * factorial(l - absolute_m)
-            / factorial(l + absolute_m)
-        )
-        positive = (
-            norm
-            * _associated_legendre(l, absolute_m, cos_theta)
-            * np.exp(1j * absolute_m * phi)
-        )
-        values[:, column] = (
-            positive if m >= 0 else ((-1) ** absolute_m) * positive.conj()
-        )
-    return values
 
 
 @dataclass(frozen=True)
@@ -152,13 +100,17 @@ class RegionalScalarSampler:
         sample_points = np.asarray(points, dtype=np.float64)
         if sample_points.ndim != 2 or sample_points.shape[1] != 3:
             raise ValueError("points must have shape (point, 3)")
-        inverse_direct = np.linalg.inv(self.direct_lattice)
-        fractional = np.mod(sample_points @ inverse_direct, 1.0)
-        displacements, sphere_sites = self._nearest_sites(fractional)
+        displacements, sphere_sites = nearest_sites(
+            sample_points,
+            self.direct_lattice,
+            self.site_fractional,
+            self.muffin_tin_radii,
+            nearest_center=True,
+        )
         inside = sphere_sites >= 0
         values = np.empty(len(sample_points), dtype=np.complex128)
         if np.any(~inside):
-            reciprocal = 2.0 * pi * inverse_direct.T
+            reciprocal = 2.0 * pi * np.linalg.inv(self.direct_lattice).T
             g_cartesian = self.g_vectors @ reciprocal
             phases = np.exp(1j * (sample_points[~inside] @ g_cartesian.T))
             values[~inside] = phases @ self.fourier_coefficients
@@ -170,27 +122,6 @@ class RegionalScalarSampler:
                 )
         return values
 
-    def _nearest_sites(self, fractional: FloatArray) -> tuple[FloatArray, NDArray[np.int64]]:
-        translations = np.asarray(tuple(product((-1.0, 0.0, 1.0), repeat=3)))
-        best_distance = np.full(len(fractional), np.inf)
-        best_displacement = np.zeros_like(fractional)
-        best_site = np.full(len(fractional), -1, dtype=np.int64)
-        for site, position in enumerate(self.site_fractional):
-            candidates = (
-                fractional[:, None, :] - position[None, None, :] - translations[None, :, :]
-            ) @ self.direct_lattice
-            distances = np.linalg.norm(candidates, axis=2)
-            images = np.argmin(distances, axis=1)
-            rows = np.arange(len(fractional))
-            site_distances = distances[rows, images]
-            replace = site_distances < best_distance
-            best_distance[replace] = site_distances[replace]
-            best_displacement[replace] = candidates[rows[replace], images[replace]]
-            best_site[replace] = site
-        outside = best_distance > self.muffin_tin_radii[best_site]
-        best_site[outside] = -1
-        return best_displacement, best_site
-
     def _sample_muffin_tin(self, site: int, displacements: FloatArray) -> ComplexArray:
         radius = np.linalg.norm(displacements, axis=1)
         channel_indices = np.flatnonzero(self.mt_channel_labels[:, 0] == site)
@@ -199,7 +130,7 @@ class RegionalScalarSampler:
             for index in channel_indices
         )
         if self.angular_basis == "complex-condon-shortley":
-            harmonics = _complex_spherical_harmonics(displacements, channels)
+            harmonics = complex_spherical_harmonics(displacements, channels)
         else:
             harmonics = np.asarray(
                 real_spherical_harmonics(displacements, channels), dtype=np.complex128
