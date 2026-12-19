@@ -33,8 +33,9 @@ The last `E_tot` is the SCF reference in Ha per primitive cell.
 
 ## Class-R replay
 
-With the pinned native build above and one thread per rank, run from
-the checkout root. This standalone comparison is not collected by pytest.
+Use the pre-upgrade solver at pymuffintin `5087a28` with the pinned native
+build above and one thread per rank. Run from the checkout root. This
+standalone comparison is not collected by pytest.
 For the radial refactor, append `--check-radials` to the script invocation
 to include the first-step radial samples and OMT fit.
 
@@ -52,6 +53,30 @@ scores matrices and bands separately at each k point. The archived
 anti-Hermitian norm, not the entire unprojected matrix, was archived
 before projection. That norm, the density residuals, `N_occ` and `N_total`
 are reported only. The charge comparison is on `N_rep` before scaling.
+
+## Class-A interstitial replay
+
+Run `python tests/check_nmto_i1.py` from the checkout root with the
+version-1 raw export (libmuffintin `03e4fc1`). The constant-field check
+uses $C = -0.375$ Ha and a hard-sphere volume fraction of $\pi/80$.
+Complete versus blocked export parity is checked separately in
+libmuffintin and by the native carbon MPI test.
+
+For the band comparison, the runner zero-pads the diamond starting
+density onto the finest field layout and builds **one** potential.
+It truncates the raw and masked spectra at $7$, $24$ and $40$ inverse
+bohr, retaining the finest quadrature, radial wells, interstitial mean,
+energy nodes and USW cutoff of $9$ inverse bohr throughout. It compares
+the four valence and four conduction energies at each of the three
+irreducible points without shifting their energy zeros or updating the
+density. Each projection is compared to its own finest spectrum.
+
+| Maximum absolute difference | Bound |
+|---|---|
+| Interstitial mean versus $C$ | $10^{-14}$ Ha |
+| Raw bands at 7 versus 40 | Half the corresponding masked error |
+| Raw bands at 24 versus 40 | 0.5 meV |
+| Raw versus masked bands at 40 | 1.0 meV |
 
 ## Continuity
 
