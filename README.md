@@ -106,6 +106,20 @@ from the grid is accepted only if `fractional_positions` proves that
 the exact shift permutes sites within their crystallographic orbits.
 `translation_correction` reports the largest fractional adjustment.
 
+**Periodic NMTO octree projection is unaccepted.** Its acceptance gate
+`G-BDMK-1v2` failed on the earlier fixture, which predates the continuous
+OMT fit: the next partition required 8,352 leaves against a budget of
+4,096. The gate has not been rerun on the current fixture.
+
+For periodic NMTO bands, pass the basis evaluator and the **unweighted**
+matrices from `nmto_density_matrices(bands, occupations)` after the
+corrected solve to `pymuffintin.mto.mt_bdmk_projection.project_nmto_density`.
+It starts at the origin of the evaluator's cell and takes the same
+`order`, `tolerance` and `max_level` keywords. The evaluator applies the
+k weights; the tree averages the active symmetry operations. The returned
+`density.integral()` measures represented charge before normalization,
+not the occupation count. See the [frozen cubic example](tests/data/bdmk/).
+
 `LeafDensity.linear_combination(fields, weights)` and
 `field.rms_difference(other)` work on the union tree. After mixing,
 `field.coarsened(tolerance, min_level=result.symmetry_min_level)` applies
