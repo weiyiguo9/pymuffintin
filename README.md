@@ -178,6 +178,43 @@ The continuous-source design follows
 [`dmk`](https://github.com/flatironinstitute/dmk) and the Ewald normalization
 follows [`PeriodicDMK`](https://github.com/xuanzhaogao/PeriodicDMK).
 
+### Input-density electrostatics
+
+`pymuffintin.mto.mt_bdmk.solve_electrostatics` takes a real periodic
+`LeafDensity` for the valence, Cartesian site positions, nuclear charges,
+Gaussian exponents and spherical core tables. Each table stores radii and
+number density $n_c(r)$ on the extended mesh, without a radial Jacobian.
+Use `None` for a site without core electrons. The valence partition must
+resolve the compensation Gaussians as well as the valence density.
+
+For each site the Gaussian $g_R$ has charge $N_{c,R}-Z_R$ and exponent
+$\alpha_R$ in $\exp(-\alpha_R r^2)$. The local radial potential includes
+the point nucleus. Periodic images and overlapping tails enter through
+the spherical average of each translated potential. With $T=n_v+g$,
+$D=n_c-g$ and $L=D-\sum_R Z_R\delta_R$, the tree solves for $V_T$.
+Each site contributes a constant to $V_L$:
+
+```math
+s_R=\frac{2\pi}{3\Omega}\left(4\pi\int_0^\infty r^4 n_{c,R}(r)\,dr
+-\frac{3(N_{c,R}-Z_R)}{2\alpha_R}\right).
+```
+
+The result's `evaluate` samples $V_T+V_L$ off the nuclei in the zero-cell-mean
+gauge. `regular_nuclear_potential` omits just the divergent self term.
+Reciprocity gives $\langle T,V_L\rangle=\langle L,V_T\rangle$, avoiding
+singular tree quadrature. The returned `energy`, `coulomb` and `madelung`
+are per-cell values on the same input density:
+
+```math
+\begin{aligned}
+E_{\mathrm{es}} &= \tfrac12\langle T,V_T\rangle + \langle L,V_T\rangle
++ \tfrac12\langle L,V_L\rangle_{\mathrm{reg}},\\
+\mathrm{coulomb} &= \langle n_v+n_c,V_T\rangle + \langle L,V_T\rangle
++ \langle D,V_L\rangle,\\
+\mathrm{madelung} &= 2E_{\mathrm{es}} - \mathrm{coulomb}.
+\end{aligned}
+```
+
 ## MTO interpolation laboratory
 
 `pymuffintin.mto` implements the pure-Python

@@ -51,7 +51,8 @@ class TreeSymmetry:
             ):
                 raise ValueError(
                     f"tree symmetry requires dyadic translations through level {max_level}; "
-                    "nonexact input requires an exact site permutation within roundoff"
+                    "the shift may differ by at most eight machine epsilons and the "
+                    "dyadic candidate must permute the supplied sites exactly"
                 )
 
         steps = (exact * denominator).astype(np.int64) % denominator
