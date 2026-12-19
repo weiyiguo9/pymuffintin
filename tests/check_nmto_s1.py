@@ -1,4 +1,4 @@
-"""G-FPNMTO-S1: run once with P4 on the import path, then once with P5."""
+"""G-FPNMTO-S1v2: run once with P4 on the import path, then once with P5."""
 
 import argparse
 from pathlib import Path
@@ -67,7 +67,7 @@ def main() -> None:
     mode.add_argument("--write-p4-reference", type=Path, metavar="FILE")
     mode.add_argument("--compare", type=Path, metavar="FILE")
     args = parser.parse_args()
-    print("G-FPNMTO-S1, class A; solver:", scf.__file__)
+    print("G-FPNMTO-S1v2, class A; solver:", scf.__file__)
     print("Verdict: Q1 and Q2 only. Q3 is record only by user decision of 2026-12-20.")
     if args.write_p4_reference is not None:
         reference = _single_step()

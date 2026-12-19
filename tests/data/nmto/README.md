@@ -47,7 +47,7 @@ For the worst level, the masked result approached the raw reference
 roughly as $1/G$: 656, 191 and 118 meV at 7, 24 and 40 inverse bohr.
 The 1.0 meV bound was therefore out of reach on this ladder.
 
-## Class-A spline replay
+## Class-A spline replay (`G-FPNMTO-S1v2`)
 
 Use [the standalone runner](../../check_nmto_s1.py) with libmuffintin
 `03e4fc1` and one thread. Use the P4 source tree only on the first call.
@@ -68,9 +68,10 @@ interior points and evaluate the endpoint derivatives analytically.
 Both energy calculations use the first iteration on the same starting
 density and the native shell knots. The runner records the P5 energy
 per atom, the unmodified P4 result and their absolute difference. The
-user removed Q3 from the verdict on 2026-12-20: the proposed fourfold
-linear reference had rank 22 for 53 columns on this quadrature. Only
-the shell fit and the density jumps are scored.
+original `G-FPNMTO-S1` was superseded without a run: its proposed
+fourfold linear reference had rank 22 for 53 columns on this quadrature.
+By user decision on 2026-12-20 (harness `evt-0101`), only the shell fit
+and the density jumps are scored in `G-FPNMTO-S1v2`.
 
 | Quantity | Absolute bound |
 |---|---|
