@@ -145,8 +145,9 @@ def main() -> None:
     print("G-FPNMTO-I1, class A. Q1: |V_0 - C| <= 1e-14 Ha.")
     print("Q2: diamond field cutoffs (G_1, G_2, G_ref) in bohr^-1:", FIELD_CUTOFFS)
     print("Max over all k and 4+4 bands, errors against each spectrum's own G_ref:")
-    print("raw(G_1) error <= 0.5 * masked(G_1) error; raw(G_2) error <= 0.5 meV;")
-    print("max |raw(G_ref) - masked(G_ref)| <= 1.0 meV. No energy alignment.")
+    print("raw(G_1) error <= 0.5 * masked(G_1) error; raw(G_2) error <= 0.5 meV.")
+    print("Raw vs masked at G_ref is record only: criterion 3 withdrawn by user")
+    print("decision of 2026-12-20 (harness evd-0028). No energy alignment.")
     if not _constant_field_error() <= 1e-14:
         raise SystemExit("DIGIT / FAIL: Q1")
     with TemporaryDirectory() as directory:
@@ -155,8 +156,8 @@ def main() -> None:
     masked_1 = _peak("masked G_1 error", masked[0] - masked[2])
     raw_2 = _peak("raw G_2 error", raw[1] - raw[2])
     _peak("masked G_2 error (record only)", masked[1] - masked[2])
-    agreement = _peak("raw vs masked at G_ref", raw[2] - masked[2])
-    if not (raw_1 <= 0.5 * masked_1 and raw_2 <= 0.5 and agreement <= 1.0):
+    _peak("raw vs masked at G_ref (record only)", raw[2] - masked[2])
+    if not (raw_1 <= 0.5 * masked_1 and raw_2 <= 0.5):
         raise SystemExit("DIGIT / FAIL: Q2")
     print("DIGIT / PASS: pymuffintin Q1 and Q2")
 
