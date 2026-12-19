@@ -80,6 +80,17 @@ and the density jumps are scored in `G-FPNMTO-S1v2`.
 | Schrödinger density jumps, orders 0, 1, 2 at both radii | $10^{-13}$, $10^{-10}$, $10^{-8}$ in atomic units |
 | P5 versus native-knot P4 total energy | Record only (Ha/atom) |
 
+The single `G-FPNMTO-S1v2` run on `57363f6` passed Q1 and five of six Q2
+inequalities but failed at the hard radius: the absolute second-derivative
+jump was $2.06 \times 10^{-8}\,\mathrm{bohr}^{-5}$ against a bound of
+$10^{-8}\,\mathrm{bohr}^{-5}$ (`evd-0032`).
+At steps of 0.004, 0.002 and 0.001 bohr, the apparent jump fell by about
+a factor of eight per halving, as expected for the truncation error of
+the one-sided quartic stencil (`evd-0033`).
+The user accepted P5 on 2026-12-20 with that failure on record.
+The numerical runner is unchanged and reproduces the failure at
+$h = 10^{-3}$ bohr.
+
 ## Continuity
 
 `continuity.npz` holds observations, not zero-jump targets. The three-node
