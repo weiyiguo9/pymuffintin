@@ -44,10 +44,9 @@ def test_fast_periodic_dmk_matches_dense_oracle_and_wraps(value: complex | float
         density=density,
         tolerance=1.0e-6,
         source_quadrature_order=24,
-        local_quadrature_order=14,
     )
     fast = FastPeriodicDmk(**settings, gaussian_order=20)
-    dense = PeriodicDmk(**settings)
+    dense = PeriodicDmk(**settings, local_quadrature_order=14)
     targets = np.array(
         [
             [0.13, 0.11, -0.07],
@@ -71,7 +70,6 @@ def test_fast_periodic_reciprocal_nufft_matches_dense_sum() -> None:
         tolerance=1.0e-7,
         gaussian_order=12,
         source_quadrature_order=12,
-        local_quadrature_order=9,
     )
     targets = np.array(
         [[0.17, -0.21, 0.33], [-1.14, 0.72, 1.48], [0.49, -0.41, -0.29]],
@@ -101,7 +99,6 @@ def test_fast_periodic_dependency_error_and_neutrality(monkeypatch: pytest.Monke
         tolerance=1.0e-4,
         gaussian_order=8,
         source_quadrature_order=6,
-        local_quadrature_order=6,
     )
     small_density = LeafDensity(
         density.tree,
@@ -149,7 +146,6 @@ def test_fast_periodic_work_has_fixed_precision_linear_source_scaling() -> None:
         tolerance=1.0e-4,
         gaussian_order=6,
         source_quadrature_order=6,
-        local_quadrature_order=5,
     )
     targets_one = np.asarray(density_one.tree.centers, dtype=np.float64)
     targets_two = np.asarray(density_two.tree.centers, dtype=np.float64)

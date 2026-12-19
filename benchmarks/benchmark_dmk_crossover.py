@@ -51,9 +51,8 @@ def main() -> None:
         density=density,
         tolerance=args.tolerance,
         source_quadrature_order=source_order,
-        local_quadrature_order=14,
     )
-    direct = PeriodicDmk(**common)
+    direct = PeriodicDmk(**common, local_quadrature_order=14)
     fast = FastPeriodicDmk(
         **common,
         gaussian_order=args.gaussian_order,

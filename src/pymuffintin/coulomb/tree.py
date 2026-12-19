@@ -230,9 +230,10 @@ class AdaptiveTree:
 
     def locate(self, points: FloatArray) -> IntArray:
         """Return leaf ids; split planes belong to the upper cell."""
-        return self._local_ids(self.local_coordinates(points))
+        return self.local_ids(self.local_coordinates(points))
 
-    def _local_ids(self, local: FloatArray) -> IntArray:
+    def local_ids(self, local: FloatArray) -> IntArray:
+        """Locate points already wrapped and expressed in the cell frame."""
         if np.any((local < 0.0) | (local > self.width)):
             raise ValueError("point lies outside root")
         side = 1 << self.max_level

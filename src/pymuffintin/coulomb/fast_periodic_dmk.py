@@ -8,9 +8,10 @@ from types import ModuleType
 import numpy as np
 from numpy.typing import NDArray
 
+from .density import LeafField, leaf_nodes
 from .fast_dmk import _real_space
 from .kernels import CoulombKernelSplit
-from .periodic_dmk import PeriodicDmk
+from .periodic_dmk import _PeriodicEwald
 from .tree import FloatArray
 
 
@@ -44,7 +45,7 @@ class FastPeriodicDmkWork:
 
 
 @dataclass(frozen=True)
-class FastPeriodicDmk(PeriodicDmk):
+class FastPeriodicDmk(_PeriodicEwald):
     """Use level sweeps for the real-space Ewald part and FINUFFT for the rest."""
 
     gaussian_order: int = 16
@@ -56,6 +57,17 @@ class FastPeriodicDmk(PeriodicDmk):
         object.__setattr__(self, "kernel_split", split)
         self._prepare_ewald(split.coarse_band)
 
+    def solve(self) -> LeafField:
+        """Solve once on the source nodes and fix the interpolant's cell mean."""
+        tree = self.density.tree
+        values, _ = _real_space(self.density, None, self.kernel_split)
+        nodes = leaf_nodes(tree, self.density.order)
+        reciprocal = self._reciprocal_space(tree.local_coordinates(nodes)).reshape(values.shape)
+        values += reciprocal if np.iscomplexobj(values) else reciprocal.real
+        field = LeafField.from_values(tree, values)
+        field.coefficients[:, 0, 0, 0] -= field.integral() / tree.width**3
+        return field
+
     def apply(self, targets: FloatArray) -> NDArray[np.complex128]:
         """Return the periodic potential at Cartesian targets."""
         potential, _ = self.apply_with_work(targets)
@@ -65,11 +77,7 @@ class FastPeriodicDmk(PeriodicDmk):
         self, targets: FloatArray
     ) -> tuple[NDArray[np.complex128], FastPeriodicDmkWork]:
         wrapped = self.density.tree.local_coordinates(targets)
-        real, work = _real_space(
-            self.density, wrapped, self.kernel_split.correction_bands, None,
-            self.kernel_split.proxy_order(self.density.order),
-            self.local_quadrature_order, self.tolerance,
-        )
+        real, work = _real_space(self.density, wrapped, self.kernel_split)
         potential = real + self._reciprocal_space(wrapped)
         return potential, FastPeriodicDmkWork(
             real_leaf_source_transforms=work.leaf_source_transforms,

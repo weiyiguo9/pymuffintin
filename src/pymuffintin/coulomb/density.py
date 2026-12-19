@@ -129,7 +129,7 @@ class LeafField:
     def evaluate(self, points: FloatArray) -> DensityArray:
         """Sample only the polynomial containing each target, without re-solving."""
         local = self.tree.local_coordinates(points)
-        ids = self.tree._local_ids(local)
+        ids = self.tree.local_ids(local)
         xi = 2 * (local - self.tree.local_centers[ids]) / self.tree.widths[ids, None]
         values = np.empty(ids.size, dtype=self.coefficients.dtype)
         # Bound the gathered coefficient tensor even for all p^3 targets per leaf.

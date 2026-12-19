@@ -1,13 +1,20 @@
 import numpy as np
 import pytest
+from scipy.special import erf
 
 from pymuffintin.coulomb import (
     AdaptiveTree,
     ContinuousDmk,
     CoulombKernelSplit,
+    FastDmk,
+    FastPeriodicDmk,
     LeafDensity,
+    LeafField,
     PeriodicDmk,
+    leaf_nodes,
+    project_density,
 )
+from pymuffintin.coulomb.kernels import _tail_moments, _tail_rule, _tail_tables
 
 
 def _unit_tree(*, periodic: bool = False) -> AdaptiveTree:
@@ -54,6 +61,102 @@ def test_coulomb_split_reconstructs_inverse_distance() -> None:
         rtol=1.0e-11,
         atol=1.0e-12,
     )
+
+
+def _constant_tail(points: np.ndarray, scale: float) -> np.ndarray:
+    """Subtract independent smooth tensor cubature from the prism primitive."""
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    xyz = np.stack(np.meshgrid(*([nodes / 2] * 3), indexing="ij"), axis=-1)
+    volume = weights[:, None, None] * weights[None, :, None] * weights / 8
+    r = np.linalg.norm(xyz.reshape(-1, 3) - points[:, None, :], axis=-1)
+    full = np.array([_constant_cube_potential(point) for point in points])
+    return full - (erf(scale * r) / r) @ volume.ravel()
+
+
+@pytest.mark.parametrize("tolerance", [1e-8, 1e-10])
+def test_separable_tail_across_a_face_and_at_mixed_widths(tolerance: float) -> None:
+    u, weights = _tail_rule(tolerance)
+    scale = np.sqrt(-np.log(tolerance)) / 2
+    points = np.array([[0., 0., 0.], [0.5 - 1e-7, 0.1, -0.2], [0.5 + 1e-7, 0.1, -0.2]])
+    moments = _tail_moments(1, points.ravel(), u)
+    actual = moments.reshape(len(points), 3, -1).prod(axis=1) @ weights
+    face_error = np.max(np.abs(actual - _constant_tail(points, scale)))
+
+    # A unit-width source, width-two target, same parent index. Choose
+    # different subindices and different target nodes on each axis.
+    table = _tail_tables(4, tolerance, 2, 1)
+    rows = np.array([4, 5, 4])
+    nodes = np.array([1, 2, 0])
+    point = np.array([0.5, -0.5, 0.5]) - np.cos((nodes + 0.5) * np.pi / 4)
+    mixed = 4 * (table[rows, :, nodes, 0].prod(axis=0) @ weights)
+    mixed_error = abs(mixed - _constant_tail(point[None], scale / 2)[0])
+    print(f"tail tol={tolerance:g} G={len(u)} face={face_error:.4e} mixed={mixed_error:.4e}")
+    assert face_error <= tolerance and mixed_error <= tolerance
+
+
+def _graded_tree(periodic: bool) -> AdaptiveTree:
+    tree = AdaptiveTree.uniform(-0.5 * np.ones(3), np.eye(3), 1, periodic=(periodic,) * 3)
+    return tree.refine(np.arange(8) == 7, max_level=2)
+
+
+@pytest.mark.parametrize("tolerance", [1e-8, 1e-10])
+def test_free_space_same_tree_and_exterior(tolerance: float) -> None:
+    # V and its normal derivative vanish at every face. Its zero extension
+    # therefore solves the free-space problem without a surface charge.
+    def source(xyz: np.ndarray) -> np.ndarray:
+        square = xyz**2
+        f = (1 - 4 * square) ** 2
+        second = -16 + 192 * square
+        laplacian = second * np.roll(f, 1, axis=1) * np.roll(f, 2, axis=1)
+        return -laplacian.sum(axis=1) / (4 * np.pi)
+
+    tree = _graded_tree(False)
+    density = project_density(tree, source, order=5)
+    solver = FastDmk(density, tolerance=tolerance)
+    field = solver.solve()
+    assert isinstance(field, LeafField) and field.tree is tree
+    nodes = leaf_nodes(tree, density.order)
+    probes = np.array([[-0.28, 0.09, -0.33], [0.0, 0.0, 0.0], [0.29, 0.17, 0.24]])
+    exact = np.prod((1 - 4 * np.vstack((nodes, probes)) ** 2) ** 2, axis=1)
+    values = np.concatenate((field.values().ravel(), field.evaluate(probes)))
+    tree_error = np.max(np.abs(values - exact))
+    point_error = np.max(np.abs(solver.apply(probes) - exact[-len(probes):]))
+
+    cube = FastDmk(LeafDensity(_unit_tree(), np.ones((1, 1, 1, 1))), tolerance=tolerance)
+    exterior = np.array([[1.3, 0.17, -0.09], [8.25, -0.7, 0.28], [-16.0, 1.7, -0.9]])
+    reference = np.array([_constant_cube_potential(x) for x in exterior])
+    far_error = np.max(np.abs(cube.apply(exterior) - reference))
+    print(f"open tol={tolerance:g} tree={tree_error:.4e} point={point_error:.4e} "
+          f"exterior={far_error:.4e}")
+    assert tree_error <= tolerance and point_error <= tolerance and far_error <= tolerance
+
+
+@pytest.mark.parametrize("tolerance", [1e-8, 1e-10])
+def test_periodic_same_tree_against_sawtooth_and_ewald(tolerance: float) -> None:
+    # V'' = -8 pi x, with periodic value and derivative and zero mean.
+    tree = _graded_tree(True)
+    density = project_density(tree, lambda points: 2 * points[:, 0], order=4)
+    solver = FastPeriodicDmk(density, tolerance=tolerance)
+    field = solver.solve()
+    assert isinstance(field, LeafField) and field.tree is tree
+    nodes = leaf_nodes(tree, density.order)
+    probes = np.array([[0.125, 0.08, -0.06], [-0.12, 0.13, 0.1], [1.125, 0.08, -0.06]])
+    x = (np.vstack((nodes, probes))[:, 0] + 0.5) % 1 - 0.5
+    exact = (np.pi / 3) * x * (1 - 4 * x**2)
+    values = np.concatenate((field.values().ravel(), field.evaluate(probes)))
+    tree_error = np.max(np.abs(values - exact))
+    direct = solver.apply(probes)
+    point_error = np.max(np.abs(direct - exact[-len(probes):]))
+    reference = PeriodicDmk(
+        project_density(_unit_tree(periodic=True), lambda points: 2 * points[:, 0], order=2),
+        tolerance=tolerance, source_quadrature_order=20, local_quadrature_order=20,
+    )
+    ewald_error = np.max(np.abs(direct[:2] - reference.apply(probes[:2])))
+    mean = abs(field.integral())
+    print(f"periodic tol={tolerance:g} tree={tree_error:.4e} point={point_error:.4e} "
+          f"Ewald={ewald_error:.4e} mean={mean:.4e}")
+    assert tree_error <= tolerance and point_error <= tolerance
+    assert ewald_error <= tolerance and mean <= tolerance
 
 
 def test_continuous_dmk_constant_leaf_matches_direct_cubature() -> None:

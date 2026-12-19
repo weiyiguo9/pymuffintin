@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 from math import ceil, inf, log, log10, pi, sqrt
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
-from scipy.special import erf, erfc
+from scipy.special import erf, erfc, roots_legendre
+
+from pymuffintin.tensor import contract
+
+from .density import _nodes
+
+
+FloatArray = NDArray[np.float64]
 
 
 def _tail_kernel(scale: float, radii: NDArray[np.float64]) -> NDArray[np.float64]:
@@ -144,3 +152,81 @@ def _make_gaussian_band(
     nodes = midpoint + half_width * abscissae
     weights = (2.0 / sqrt(pi)) * half_width * quadrature_weights
     return GaussianBand(lower, upper, nodes, weights, cutoff_radius)
+
+
+@lru_cache(maxsize=8)
+def _tail_rule(tolerance: float) -> tuple[FloatArray, FloatArray]:
+    """Integrate (2/sqrt(pi)) u du in the inverse dimensionless Gaussian scale."""
+    upper = 2.0 / sqrt(-log(tolerance))
+    # A target near a face can have a thin transition at u = distance to face.
+    # Geometric panels resolve it; each smaller panel carries less weight.
+    panels = 12 + max(0, ceil(log(2.0 * upper) / log(3.0)))
+    edges = upper * 3.0 ** np.arange(-panels, 1)
+    nodes = [0.5 * edges[:1]]
+    weights = [edges[:1]]
+    for panel, (left, right) in enumerate(zip(edges[:-1], edges[1:])):
+        x, w = roots_legendre(min(16, 5 + panel))
+        half = 0.5 * (right - left)
+        nodes.append(0.5 * (right + left) + half * x)
+        weights.append(half * w)
+    u = np.concatenate(nodes)
+    return u, (2.0 / sqrt(pi)) * u * np.concatenate(weights)
+
+
+def _tail_moments(order: int, offsets: FloatArray, u: FloatArray) -> FloatArray:
+    """Integrate exp(-v²) T_a(2d + 2uv) over the source interval in v.
+
+    Offsets d are measured from the source center in units of its width.
+    The returned axes are offset, inverse Gaussian scale, and degree a.
+    """
+    # |v| > 6 contributes less than 4e-17 even before multiplication by u.
+    reach = 6.0 * u
+    d = offsets[:, None]
+    left = np.clip(-0.5 - d, -reach, reach) / u
+    right = np.clip(0.5 - d, -reach, reach) / u
+    target, gaussian = np.nonzero(left < right)
+    lo, hi = left[target, gaussian], right[target, gaussian]
+    half = 0.5 * (hi - lo)
+    # Keep at least 76 degrees of quadrature exactness for exp(-v²) after T_a.
+    x, w = roots_legendre(38 + (order + 1) // 2)
+    v = lo[:, None] + half[:, None] * (1.0 + x)
+    weighted = half[:, None] * w * np.exp(-np.square(v))
+    xi = 2.0 * np.clip(offsets[target, None] + u[gaussian, None] * v, -0.5, 0.5)
+
+    moments = np.zeros((len(offsets), len(u), order), dtype=np.float64)
+    moments[target, gaussian, 0] = weighted.sum(axis=-1)
+    if order > 1:
+        moments[target, gaussian, 1] = contract("iq,iq->i", weighted, xi)
+        twice_xi = 2.0 * xi
+        previous, current = 1.0, xi
+        for degree in range(2, order):
+            previous, current = current, twice_xi * current - previous
+            moments[target, gaussian, degree] = contract("iq,iq->i", weighted, current)
+    return moments
+
+
+# The common terminal box has width H. Beyond two H the omitted tail is
+# exponentially small; centers three coarse indices apart have gap >= 2H.
+_TAIL_SHIFTS = np.arange(-2, 3)
+
+
+@lru_cache(maxsize=16)
+def _tail_tables(
+    order: int, tolerance: float, source_scale: int, target_scale: int
+) -> FloatArray:
+    """1D coefficient-to-node maps, independent of the absolute level.
+
+    The two scales count source and target boxes per H. One scale is 1.
+    Within each shift the fine subindex varies fastest, as in the stencil.
+    """
+    a, b = source_scale, target_scale
+    centers = (
+        a * (_TAIL_SHIFTS[:, None] + (np.arange(b) + 0.5) / b)
+        - (np.arange(a) + 0.5)
+    )
+    offsets = centers.reshape(-1, 1) + (0.5 * a / b) * _nodes(order)
+    u, _ = _tail_rule(tolerance)
+    # d is in source widths; convert inverse Gaussian length from H to
+    # those units as well. The dimensional prefactor remains H².
+    table = _tail_moments(order, offsets.ravel(), a * u)
+    return table.reshape(-1, order, len(u), order).transpose(0, 2, 1, 3)

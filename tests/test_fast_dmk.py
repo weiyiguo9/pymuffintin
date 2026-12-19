@@ -51,9 +51,8 @@ def test_fast_dmk_matches_continuous_for_low_order_inside_and_outside(
         density=density,
         tolerance=1.0e-8,
         gaussian_order=14,
-        local_quadrature_order=9,
     )
-    reference = ContinuousDmk(**settings, source_quadrature_order=14)
+    reference = ContinuousDmk(**settings, source_quadrature_order=14, local_quadrature_order=9)
     solver = FastDmk(**settings)
     targets = np.array(
         [
@@ -82,7 +81,6 @@ def test_fast_dmk_matches_continuous_on_a_two_to_one_partition() -> None:
         density=density,
         tolerance=1.0e-8,
         gaussian_order=14,
-        local_quadrature_order=9,
     )
     solver = FastDmk(**settings)
     targets = np.array(
@@ -92,7 +90,7 @@ def test_fast_dmk_matches_continuous_on_a_two_to_one_partition() -> None:
 
     np.testing.assert_allclose(
         solver.apply(targets),
-        ContinuousDmk(**settings, source_quadrature_order=14).apply(targets),
+        ContinuousDmk(**settings, source_quadrature_order=14, local_quadrature_order=9).apply(targets),
         rtol=3.0e-6,
         atol=3.0e-8,
     )
@@ -104,7 +102,6 @@ def test_fast_dmk_far_work_depends_on_target_cells_not_target_count() -> None:
         density=density,
         tolerance=1.0e-7,
         gaussian_order=10,
-        local_quadrature_order=8,
     )
     one = np.array([[-0.31, -0.29, -0.27]], dtype=np.float64)
     many = np.repeat(one, 24, axis=0)
@@ -128,7 +125,6 @@ def test_fast_dmk_work_scales_with_hierarchy_not_leaf_target_product() -> None:
             density=density,
             tolerance=1.0e-1,
             gaussian_order=1,
-            local_quadrature_order=1,
         )
         target_count = density.tree.levels.size
         targets = np.column_stack(

@@ -33,13 +33,14 @@ def main() -> None:
             density=density,
             tolerance=float(source["tolerance"]),
             source_quadrature_order=int(source["source_quadrature_order"]),
-            local_quadrature_order=int(source["local_quadrature_order"]),
         )
         fast, work = FastPeriodicDmk(
             **settings,
             gaussian_order=int(source["gaussian_order"]),
         ).apply_with_work(targets)
-        dense = PeriodicDmk(**settings).apply(targets)
+        dense = PeriodicDmk(
+            **settings, local_quadrature_order=int(source["local_quadrature_order"])
+        ).apply(targets)
     np.savez(
         args.output,
         coefficient_basis=np.asarray(coefficient_basis),

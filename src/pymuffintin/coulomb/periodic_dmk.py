@@ -19,7 +19,7 @@ from .tree import PERIODIC, FloatArray
 
 
 @dataclass(frozen=True)
-class PeriodicDmk:
+class _PeriodicEwald:
     """Zero-mean periodic Green function for a bounded net charge residual.
 
     charge_tolerance is the tree quadrature budget in electrons per cell;
@@ -29,17 +29,12 @@ class PeriodicDmk:
     density: LeafDensity
     tolerance: float = 1.0e-10
     source_quadrature_order: int = 16
-    local_quadrature_order: int = 10
     charge_tolerance: float | None = None
     pre_removal_charge: float | complex = field(init=False)
     ewald_alpha: float = field(init=False)
     reciprocal_order: int = field(init=False)
     wave_numbers: FloatArray = field(init=False)
     reciprocal_coefficients: NDArray[np.complex128] = field(init=False)
-
-    def __post_init__(self) -> None:
-        # Keep the direct Ewald reference independent of the fast band layout.
-        self._prepare_ewald(None)
 
     def _prepare_ewald(self, coarse: GaussianBand | None) -> None:
         tree = self.density.tree
@@ -49,15 +44,9 @@ class PeriodicDmk:
         logarithm = -log(self.tolerance)
         alpha = sqrt(logarithm) / tree.width if coarse is None else coarse.upper
         reciprocal_order = int(np.ceil(sqrt(logarithm) * alpha * tree.width / pi))
-        for name, value, minimum in (
-            ("local_quadrature_order", self.local_quadrature_order, self.density.order),
-            (
-                "source_quadrature_order", self.source_quadrature_order,
-                max(self.density.order, 2 * reciprocal_order),
-            ),
-        ):
-            if type(value) is not int or value < minimum:
-                raise ValueError(f"{name} must be an integer of at least {minimum}")
+        minimum = max(self.density.order, 2 * reciprocal_order)
+        if type(self.source_quadrature_order) is not int or self.source_quadrature_order < minimum:
+            raise ValueError(f"source_quadrature_order must be an integer of at least {minimum}")
         bound = self.tolerance if self.charge_tolerance is None else self.charge_tolerance
         density, charge = self.density.neutralized(bound)
         object.__setattr__(self, "pre_removal_charge", charge)
@@ -79,6 +68,19 @@ class PeriodicDmk:
         object.__setattr__(self, "reciprocal_order", reciprocal_order)
         object.__setattr__(self, "wave_numbers", wave_numbers)
         object.__setattr__(self, "reciprocal_coefficients", green * rho_hat)
+
+
+@dataclass(frozen=True)
+class PeriodicDmk(_PeriodicEwald):
+    """Direct periodic Ewald oracle with pointwise real-space cubature."""
+
+    local_quadrature_order: int = 10
+
+    def __post_init__(self) -> None:
+        minimum = self.density.order
+        if type(self.local_quadrature_order) is not int or self.local_quadrature_order < minimum:
+            raise ValueError(f"local_quadrature_order must be an integer of at least {minimum}")
+        self._prepare_ewald(None)
 
     def apply(self, targets: FloatArray) -> NDArray[np.complex128]:
         """Return the potential at Cartesian targets."""

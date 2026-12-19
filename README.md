@@ -93,7 +93,8 @@ from pymuffintin.coulomb import AdaptiveTree, FastPeriodicDmk, project_density
 tree = AdaptiveTree.uniform(np.zeros(3), np.eye(3), 1, periodic=(True,) * 3)
 rho = project_density(tree, lambda xyz: np.sin(2 * np.pi * xyz[:, 0]), order=6)
 solver = FastPeriodicDmk(rho, tolerance=1e-8)
-potential = solver.apply(np.array([[0.25, 0.5, 0.5]]))
+field = solver.solve()
+potential = field.evaluate(np.array([[0.25, 0.5, 0.5]]))
 ```
 
 Both periodic solvers bound the original integrated charge by
@@ -113,8 +114,35 @@ $s=\sqrt{-\log(\mathrm{tolerance})}$ a correction band on width $h$
 covers $[s/(4h),s/(2h)]$. The proxy order is the larger of the leaf order
 and twice the requested number of decimal digits (16 at $10^{-8}$ and
 20 at $10^{-10}$). This is an interpolation rule, not a guarantee on the
-total potential error. Same-level work counts measure one-axis translations,
-not full box pairs. Point-target near fields still use Duffy cubature.
+total potential error. The polynomial order of the output is the source
+order, so off-grid accuracy also requires a tree that resolves the potential.
+
+Both fast solvers return a `LeafField` on the source tree from `solve()`.
+The periodic solver removes the constant mode of the interpolant. Subsequent
+`field.evaluate(points)` calls need neither DMK nor FINUFFT. For independent
+point targets, including exterior open-boundary probes, use `solver.apply`.
+Outside the open root the solver evaluates the analytic coarse kernel
+against root proxy charges rather than using a fixed Gaussian rule whose
+accuracy would deteriorate with distance.
+
+For a pair of leaves of widths $h_s,h_t$ the tree sweeps stop at the last
+common level, of width $H=\max(h_s,h_t)$. With $u=1/(tH)$, the remaining
+kernel integral separates into three dimensionless one-dimensional
+Chebyshev moment tables and an outer quadrature with weight
+$2 H^2 u/\sqrt{\pi}$. Tables depend only on order, tolerance and width
+ratio. Geometric panels in $u$ resolve targets close to box faces. Only
+the direct oracles use pointwise Duffy cubature.
+
+Same-level work counts measure active one-axis translations, not full
+box pairs. For $E_x,E_y,E_z$ active edges, $G$ Gaussians and order $q$,
+the three sweeps cost approximately $2 G q^4 (E_x + E_y + E_z)$ floating
+point operations. On a sparse level count the surviving mixed rows
+$R_x,R_y$ rather than assuming they equal the target count $T$.
+With $B=\min(2,G)$, the sweep tensors occupy at most
+$q^3[T+B(R_x+R_y)]$ scalars beyond the input. The last axis accumulates
+directly into the output. Stencils, bounded edge scratch, source hierarchy
+and local tables are separate. `benchmarks/benchmark_dmk_tree.py` reports
+same-tree timings and these per-level counts on a sparse example.
 
 Install `pymuffintin[nufft]` for the fast periodic path. These are
 density-to-potential kernels, not implementations of `providers.Coulomb`.
