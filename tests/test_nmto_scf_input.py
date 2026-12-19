@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from pymuffintin.mto import BdmkSettings
 from pymuffintin.mto.scf import NmtoScfInput, NmtoScfSettings
 
 
@@ -29,8 +33,6 @@ def _settings(*, symmetry: bool = True) -> NmtoScfSettings:
 
 
 def test_settings_accept_zeroth_order_nmto_mesh() -> None:
-    from dataclasses import replace
-
     settings = replace(_settings(), energy_mesh=(-0.1,))
     assert settings.energy_mesh == (-0.1,)
 
@@ -176,6 +178,7 @@ density-tolerance = 1e-5
 max-iterations = 40
 
 [task.scf.nmto]
+full-potential = "regional-fft"
 energy-mesh = [-0.1, 0.4]
 reciprocal-cutoff = 12.6
 lattice-sum-radius = 16.0
@@ -216,6 +219,8 @@ xc-angular-order = 17
     prepared = NmtoScfInput.from_toml(input_path, native=native)
 
     assert prepared.initial_density is density
+    assert prepared.settings.full_potential == "regional-fft"
+    assert prepared.settings.bdmk is None
     assert prepared.settings.symmetry is True
     assert prepared.symmetry_dataset is not None
     assert prepared.settings.energy_mesh == (-0.1, 0.4)
@@ -245,10 +250,39 @@ def _diamond_input(settings: NmtoScfSettings, **overrides):
     return NmtoScfInput.from_python(**kwargs)
 
 
-def test_settings_validate_the_reference_potential_recipe() -> None:
-    import pytest
-    from dataclasses import replace
+def test_regional_route_requires_fields_and_forbids_bdmk_options() -> None:
+    settings = _settings()
+    assert settings.full_potential == "regional-fft"
+    assert settings.bdmk is None
+    with pytest.raises(ValueError, match="bdmk options"):
+        replace(settings, bdmk=BdmkSettings())
+    with pytest.raises(ValueError, match="mt-bdmk.*not implemented"):
+        replace(settings, full_potential="mt-bdmk")
+    for field in ("field_layout", "g_vectors"):
+        with pytest.raises(ValueError, match="regional-fft requires"):
+            _diamond_input(settings, **{field: None})
 
+
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ('full-potential = "unknown"', "full_potential must be"),
+        ('full-potential = "mt-bdmk"', "mt-bdmk.*not implemented"),
+        ('full-potential = "mt-bdmk"\n[task.scf.nmto.bdmk]', "mt-bdmk.*not implemented"),
+        ("[task.scf.nmto.bdmk]", "bdmk options"),
+        ('[task.scf.nmto.bdmk]\norder = 8', "bdmk options"),
+    ],
+)
+def test_invalid_route_fails_before_loading_checkpoint(tmp_path, options, error) -> None:
+    # No checkpoint in this directory: opening it before validation would fail.
+    source = Path(__file__).parent / "data" / "nmto" / "spherical-mt.toml"
+    task = tmp_path / "input.toml"
+    task.write_text(source.read_text() + "\n" + options + "\n")
+    with pytest.raises(ValueError, match=error):
+        NmtoScfInput.from_toml(task)
+
+
+def test_settings_validate_the_reference_potential_recipe() -> None:
     with pytest.raises(ValueError, match="reference_potential"):
         replace(_settings(), reference_potential="optimized")
     with pytest.raises(ValueError, match="potential_radius_scale"):
@@ -302,9 +336,6 @@ def test_settings_read_the_omt_keys_from_a_task() -> None:
 
 
 def test_potential_sphere_radii_default_to_the_hard_spheres_and_are_validated() -> None:
-    import pytest
-    from dataclasses import replace
-
     prepared = _diamond_input(_settings())
     np.testing.assert_array_equal(prepared.potential_sphere_radii, prepared.muffin_tin_radii)
     with pytest.raises(ValueError, match="require reference_potential='omt'"):
@@ -324,11 +355,11 @@ def test_potential_sphere_radii_default_to_the_hard_spheres_and_are_validated() 
 
 
 def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None:
-    from dataclasses import replace
-
     from pymuffintin.mto.scf import _checkpoint_annotations, recipe_annotations
 
     default = recipe_annotations(_diamond_input(_settings()))
+    assert default["nmto.recipe.full_potential"] == "regional-fft"
+    assert default["nmto.recipe.interstitial_projection"] == "masked"
     assert default["nmto.recipe.reference_potential"] == "spherical-mt"
     assert default["nmto.recipe.reference_constant"] == "interstitial-g0"
     assert default["nmto.recipe.augmentation"] == "single-hard-sphere"
@@ -354,6 +385,8 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
     )
     assert float(omt["nmto.recipe.potential_sphere_max_overlap"]) > 0.0
     for key in (
+        "nmto.recipe.full_potential",
+        "nmto.recipe.interstitial_projection",
         "nmto.recipe.envelope",
         "nmto.recipe.field_representation",
         "nmto.recipe.coulomb",
@@ -371,8 +404,6 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
 
 
 def test_resolve_potential_sphere_radii_snaps_up_to_the_native_mesh() -> None:
-    from dataclasses import replace
-
     from pymuffintin.mto.scf import resolve_potential_sphere_radii
     from pymuffintin.mto.shell import exponential_mesh
 

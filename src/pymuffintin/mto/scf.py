@@ -9,7 +9,7 @@ from itertools import product
 from pathlib import Path
 from time import perf_counter
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, TypedDict
 
 import numpy as np
 from ..contracts import FloatArray, IntArray
@@ -66,6 +66,10 @@ def _int_tuple(values: Sequence[int], size: int, name: str) -> tuple[int, ...]:
 REFERENCE_POTENTIALS = frozenset({"spherical-mt", "omt"})
 
 
+class BdmkSettings(TypedDict):
+    """Reserved NMTO sub-table. No options are enabled until mt-bdmk lands."""
+
+
 @dataclass(frozen=True)
 class NmtoScfSettings:
     """Algorithm settings shared by direct-Python and TOML inputs.
@@ -99,8 +103,16 @@ class NmtoScfSettings:
     reference_potential: str = "spherical-mt"
     potential_radius_scale: float = 1.0
     potential_radii: Mapping[str, float] | None = None
+    full_potential: Literal["regional-fft", "mt-bdmk"] = "regional-fft"
+    bdmk: BdmkSettings | None = None
 
     def __post_init__(self) -> None:
+        if self.full_potential == "mt-bdmk":
+            raise ValueError("NMTO full_potential='mt-bdmk' is not implemented yet")
+        if self.full_potential != "regional-fft":
+            raise ValueError("full_potential must be 'regional-fft' or 'mt-bdmk'")
+        if self.bdmk is not None:
+            raise ValueError("bdmk options are not valid with full_potential='regional-fft'")
         object.__setattr__(
             self,
             "energy_mesh",
@@ -193,6 +205,8 @@ class NmtoScfSettings:
                 int(nmto["xc-angular-order"])
                 if "xc-angular-order" in nmto else None
             ),
+            full_potential=nmto.get("full-potential", "regional-fft"),
+            bdmk=nmto.get("bdmk"),
             reference_potential=str(nmto.get("reference-potential", "spherical-mt")),
             potential_radius_scale=float(nmto.get("potential-radius-scale", 1.0)),
             potential_radii=(
@@ -212,7 +226,7 @@ class NmtoScfInput:
 
     native: ModuleType
     structure: object
-    field_layout: object
+    field_layout: object | None
     initial_density: object
     core_station: object
     lattice: FloatArray
@@ -220,7 +234,7 @@ class NmtoScfInput:
     atomic_numbers: IntArray
     fractional_positions: FloatArray
     muffin_tin_radii: FloatArray
-    g_vectors: IntArray
+    g_vectors: IntArray | None
     density_l_max: int
     radial_equations: tuple[str, ...]
     settings: NmtoScfSettings
@@ -230,26 +244,31 @@ class NmtoScfInput:
     k_mesh_reduction: IrreducibleKMesh | None = field(init=False)
 
     def __post_init__(self) -> None:
+        if self.settings.full_potential == "regional-fft" and (
+            self.field_layout is None or self.g_vectors is None
+        ):
+            raise ValueError("regional-fft requires field_layout and g_vectors")
         lattice = np.asarray(self.lattice, dtype=np.float64)
         positions = np.asarray(self.fractional_positions, dtype=np.float64)
         numbers = np.asarray(self.atomic_numbers, dtype=np.int64)
         radii = np.asarray(self.muffin_tin_radii, dtype=np.float64)
-        g_vectors = np.asarray(self.g_vectors, dtype=np.int64)
         if lattice.shape != (3, 3):
             raise ValueError("lattice must have shape (3, 3)")
         if positions.shape != (len(self.site_ids), 3):
             raise ValueError("fractional_positions must have shape (n_site, 3)")
         if numbers.shape != (len(self.site_ids),) or radii.shape != (len(self.site_ids),):
             raise ValueError("atomic_numbers and muffin_tin_radii must match site_ids")
-        if g_vectors.ndim != 2 or g_vectors.shape[1] != 3:
-            raise ValueError("g_vectors must have shape (n_g, 3)")
+        if self.g_vectors is not None:
+            g_vectors = np.asarray(self.g_vectors, dtype=np.int64)
+            if g_vectors.ndim != 2 or g_vectors.shape[1] != 3:
+                raise ValueError("g_vectors must have shape (n_g, 3)")
+            object.__setattr__(self, "g_vectors", g_vectors)
         if len(self.radial_equations) != len(self.site_ids):
             raise ValueError("radial_equations must contain one value per site")
         object.__setattr__(self, "lattice", lattice)
         object.__setattr__(self, "fractional_positions", positions)
         object.__setattr__(self, "atomic_numbers", numbers)
         object.__setattr__(self, "muffin_tin_radii", radii)
-        object.__setattr__(self, "g_vectors", g_vectors)
         potential_radii = (
             radii.copy()
             if self.potential_sphere_radii is None
@@ -295,7 +314,7 @@ class NmtoScfInput:
         *,
         native: ModuleType,
         structure: object,
-        field_layout: object,
+        field_layout: object | None = None,
         initial_density: object,
         core_station: object,
         lattice: Sequence[Sequence[float]],
@@ -303,7 +322,7 @@ class NmtoScfInput:
         atomic_numbers: Sequence[int],
         fractional_positions: Sequence[Sequence[float]],
         muffin_tin_radii: Sequence[float],
-        g_vectors: Sequence[Sequence[int]],
+        g_vectors: Sequence[Sequence[int]] | None = None,
         density_l_max: int,
         radial_equations: Sequence[str],
         settings: NmtoScfSettings,
@@ -328,7 +347,7 @@ class NmtoScfInput:
             atomic_numbers=np.asarray(atomic_numbers, dtype=np.int64),
             fractional_positions=np.asarray(fractional_positions, dtype=np.float64),
             muffin_tin_radii=np.asarray(muffin_tin_radii, dtype=np.float64),
-            g_vectors=np.asarray(g_vectors, dtype=np.int64),
+            g_vectors=None if g_vectors is None else np.asarray(g_vectors, dtype=np.int64),
             density_l_max=int(density_l_max),
             radial_equations=tuple(radial_equations),
             settings=settings,
@@ -369,17 +388,20 @@ class NmtoScfInput:
         structure = physics.structure()
         density = checkpoint_document["initial"]["density"]
         charge = density["n"]
-        g_vectors = [entry["g"] for entry in charge["interstitial"]["coefficients"]]
         muffin_tin_l_max = max(
             int(channel["l"])
             for site in charge["muffin_tins"]
             for channel in site["channels"]
         )
-        field_layout = native.RegionalFieldLayout(
-            structure,
-            g_vectors=g_vectors,
-            muffin_tin_l_max=muffin_tin_l_max,
-        )
+        g_vectors = None
+        field_layout = None
+        if settings.full_potential == "regional-fft":
+            g_vectors = [entry["g"] for entry in charge["interstitial"]["coefficients"]]
+            field_layout = native.RegionalFieldLayout(
+                structure,
+                g_vectors=g_vectors,
+                muffin_tin_l_max=muffin_tin_l_max,
+            )
         core_station = _core_station(native, task, geometry["site_ids"])
         return cls.from_python(
             native=native,
@@ -453,7 +475,7 @@ def _validate_symmetry_layout(scf_input: NmtoScfInput) -> None:
     reduction = scf_input.k_mesh_reduction
     assert dataset is not None and reduction is not None
     operations = np.unique(reduction.active_operation_indices)
-    vectors = {tuple(vector) for vector in scf_input.g_vectors}
+    vectors = set() if scf_input.g_vectors is None else {tuple(v) for v in scf_input.g_vectors}
     for operation in operations:
         rotation = dataset.rotations[operation]
         translation = dataset.translations[operation]
@@ -813,6 +835,8 @@ def recipe_annotations(scf_input: NmtoScfInput) -> dict[str, str]:
     shells = bool(np.any(potential > hard + 1.0e-12))
     return {
         "nmto.recipe.family": "fp-nmto",
+        "nmto.recipe.full_potential": settings.full_potential,
+        "nmto.recipe.interstitial_projection": "masked",
         "nmto.recipe.reference_potential": (
             "omt-shells" if omt else "spherical-mt"
         ),

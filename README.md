@@ -154,6 +154,7 @@ Install `pymuffintin[nmto]` for FINUFFT evaluation. The explicit numerical
 controls replace `minimum-cells` in `[task.scf.nmto]`:
 
 ```toml
+full-potential = "regional-fft"
 energy-mesh = [-0.1, 0.2]
 reciprocal-cutoff = 12.6
 lattice-sum-radius = 16.0
@@ -161,6 +162,13 @@ reference-energy = -1.0
 matrix-angular-order = 8
 # xc-angular-order = 29  # optional Lebedev algebraic exactness degree
 ```
+
+The full-potential route is independent of the reference potential.
+`regional-fft` is the default and currently the only executable route.
+It requires a regional field layout and G vectors. Both Python and TOML
+reject `mt-bdmk` and the `[task.scf.nmto.bdmk]` table before checkpoint
+loading. Checkpoints record `nmto.recipe.full_potential` and
+`nmto.recipe.interstitial_projection` (currently `masked`).
 
 These are example settings, not converged diamond parameters. The reference
 energy is a numerical splitting parameter, not a shift of the physical energy

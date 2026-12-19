@@ -78,11 +78,12 @@ from .electrons import (
     solve_nmto_bands,
 )
 if TYPE_CHECKING:
-    from .scf import NmtoScfInput, NmtoScfResult, NmtoScfSettings
+    from .scf import BdmkSettings, NmtoScfInput, NmtoScfResult, NmtoScfSettings
 
 __all__ = [
     "HARMONICS_L4",
     "IDENTITY_HARMONICS_L4",
+    "BdmkSettings",
     "BoundaryJets",
     "DownfoldedKink",
     "GreenMesh",
@@ -154,6 +155,7 @@ __all__ = [
 
 def __getattr__(name: str):
     if name in {
+        "BdmkSettings",
         "NmtoScfInput",
         "NmtoScfResult",
         "NmtoScfSettings",
