@@ -9,9 +9,10 @@ No outgoing/standing-wave branch is selected at the requested energy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from itertools import product
 from math import pi, sqrt
+from typing import NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -55,6 +56,19 @@ def _angular_at_vectors(
     return distance, real_spherical_harmonics(directions, channels)
 
 
+class PeriodicUswArrays(NamedTuple):
+    """One k slice of node-shared geometric data, valid for the SCF run."""
+
+    translations: FloatArray
+    wave_vectors: FloatArray
+    reciprocal_indices: NDArray[np.int64]
+    kinetic_energies: FloatArray
+    form_factors: ComplexArray
+    reference_boundary: ComplexArray
+    reference_regular: FloatArray
+    reference_hankel: FloatArray
+
+
 @dataclass(frozen=True)
 class PeriodicUswGeometry:
     """Geometry and reusable sums for one Cartesian Bloch vector.
@@ -82,8 +96,11 @@ class PeriodicUswGeometry:
     reference_boundary: ComplexArray = field(init=False, repr=False)
     reference_regular: FloatArray = field(init=False, repr=False)
     reference_hankel: FloatArray = field(init=False, repr=False)
+    channel_groups: tuple[tuple[int, NDArray[np.int64]], ...] = field(init=False, repr=False)
 
-    def __post_init__(self) -> None:
+    shared: InitVar[PeriodicUswArrays | None] = None
+
+    def __post_init__(self, shared: PeriodicUswArrays | None) -> None:
         if self.reference_energy >= 0.0:
             raise ValueError("periodic USW reference energy must be negative")
         if self.g_cutoff <= 0.0 or self.lattice_radius <= 0.0:
@@ -91,7 +108,14 @@ class PeriodicUswGeometry:
         for name in ("lattice", "sites", "radii", "k"):
             object.__setattr__(self, name, np.asarray(getattr(self, name), dtype=float))
         object.__setattr__(self, "channels", tuple(self.channels))
+        degrees = np.array([channel.l for channel in self.channels])
+        groups = tuple((int(l), np.flatnonzero(degrees == l)) for l in np.unique(degrees))
+        object.__setattr__(self, "channel_groups", groups)
         object.__setattr__(self, "volume", float(abs(np.linalg.det(self.lattice))))
+        if shared is not None:
+            for name, array in shared._asdict().items():
+                object.__setattr__(self, name, array)
+            return
         reciprocal = 2.0 * pi * np.linalg.inv(self.lattice).T
         translations = _vectors_within(self.lattice, np.zeros(3), self.lattice_radius)
         wave_vectors = _vectors_within(reciprocal, self.k, self.g_cutoff)
@@ -204,42 +228,47 @@ class PeriodicUswGeometry:
         fourier = contract("pi,ij->pj", form, inverse) / (self.volume * denominator[:, None])
         return PeriodicUswSample(self, float(energy), slope, slope_dot, inverse, fourier)
 
-    def reference_values(self, points: FloatArray) -> ComplexArray:
-        """Evaluate the negative-reference source layers, including shell interiors."""
+    def reference_values(
+        self, points: FloatArray, *, k_cartesian: FloatArray | None = None
+    ) -> ComplexArray:
+        """Evaluate the same real source layers at one or several Bloch vectors.
 
+        The default is (point, basis) at this geometry's k. Passing a k mesh
+        adds a leading k axis. Only the translation phases depend on k.
+        """
         points = np.asarray(points, dtype=float)
+        k_points = self.k[None, :] if k_cartesian is None else k_cartesian
         count = len(self.channels)
-        values = np.zeros((len(points), len(self.sites) * count), dtype=complex)
-        phase = np.exp(1j * (self.translations @ self.k))
+        values = np.zeros((len(k_points), len(points), len(self.sites) * count), dtype=complex)
+        phases = np.exp(1j * (self.translations @ k_points.T))
         for site, (center, radius) in enumerate(zip(self.sites, self.radii, strict=True)):
-            for translation, bloch_phase in zip(self.translations, phase, strict=True):
+            start = site * count
+            for translation, phase in zip(self.translations, phases, strict=True):
                 distance, angular = _angular_at_vectors(points - center - translation, self.channels)
-                inside = distance < radius
-                outside = ~inside
-                for local, channel in enumerate(self.channels):
-                    index = site * count + local
+                inside = (distance < radius) & (distance > 0.0)
+                outside = distance >= radius
+                at_center = distance == 0.0
+                for l, columns in self.channel_groups:
+                    index = start + columns[0]
                     radial = np.empty(len(points))
                     if np.any(outside):
-                        h, _ = _decaying_hankel(channel.l, self.reference_energy, distance[outside])
+                        h, _ = _decaying_hankel(l, self.reference_energy, distance[outside])
                         radial[outside] = -2.0 * self.reference_regular[index] * h
-                    nonzero_inside = inside & (distance > 0.0)
-                    if np.any(nonzero_inside):
-                        j, _ = _regular_bessel(channel.l, self.reference_energy, distance[nonzero_inside])
-                        radial[nonzero_inside] = -2.0 * self.reference_hankel[index] * j
-                    radial[distance == 0.0] = (
-                        -2.0 * self.reference_hankel[index] if channel.l == 0 else 0.0
-                    )
-                    values[:, index] += bloch_phase * radial * angular[:, local]
-        return values
+                    if np.any(inside):
+                        j, _ = _regular_bessel(l, self.reference_energy, distance[inside])
+                        radial[inside] = -2.0 * self.reference_hankel[index] * j
+                    radial[at_center] = -2.0 * self.reference_hankel[index] if l == 0 else 0.0
+                    angular[:, columns] *= radial[:, None]
+                values[:, :, start : start + count] += phase[:, None, None] * angular
+        return values[0] if k_cartesian is None else values
 
 
 @dataclass(frozen=True)
 class PeriodicUswSample:
     """One periodic unit-boundary basis and its consistent slope matrices.
 
-    ``fourier_coefficients`` are the full Bloch coefficients, not the smooth
-    reference correction. ``evaluate`` applies the resolvent subtraction
-    before a batched type-2 NUFFT, with tolerance 1e-12 and one FFT thread.
+    The Fourier coefficients are the full Bloch coefficients, before
+    subtraction of the reference resolvent.
     """
 
     geometry: PeriodicUswGeometry
@@ -252,34 +281,48 @@ class PeriodicUswSample:
     def evaluate(
         self, points: FloatArray, *, reference_values: ComplexArray | None = None
     ) -> ComplexArray:
-        """Evaluate full envelopes; a reusable reference layer may be supplied."""
+        """Evaluate one energy with shape (point, basis)."""
+        return evaluate_energy_nodes((self,), points, reference_values=reference_values)[0]
 
-        import finufft
 
-        geometry = self.geometry
-        reference = geometry.reference_values(points) if reference_values is None else reference_values
-        coefficients = self.fourier_coefficients * (
-            (self.energy - geometry.reference_energy)
-            / (geometry.kinetic_energies - geometry.reference_energy)
-        )[:, None]
-        indices = geometry.reciprocal_indices
-        half_width = np.max(np.abs(indices), axis=0)
-        grid = np.zeros(
-            (coefficients.shape[1], *(2 * half_width + 1)), dtype=complex
+def evaluate_energy_nodes(
+    samples: tuple[PeriodicUswSample, ...],
+    points: FloatArray,
+    *,
+    reference_values: ComplexArray | None = None,
+) -> ComplexArray:
+    """Evaluate all nodes at one k in a single type-2 NUFFT, energy-major."""
+    import finufft
+
+    geometry = samples[0].geometry
+    points = np.asarray(points, dtype=float)
+    if reference_values is None:
+        reference_values = geometry.reference_values(points)
+    indices = geometry.reciprocal_indices
+    half_width = np.max(np.abs(indices), axis=0)
+    shifted = indices + half_width
+    basis_size = len(samples[0].boundary_inverse)
+    grid = np.zeros((len(samples) * basis_size, *(2 * half_width + 1)), dtype=complex)
+    denominator = geometry.kinetic_energies - geometry.reference_energy
+    for node, sample in enumerate(samples):
+        scale = (sample.energy - geometry.reference_energy) / denominator
+        block = grid[node * basis_size : (node + 1) * basis_size]
+        block[:, shifted[:, 0], shifted[:, 1], shifted[:, 2]] = (
+            sample.fourier_coefficients.T * scale
         )
-        shifted = indices + half_width
-        grid[:, shifted[:, 0], shifted[:, 1], shifted[:, 2]] = coefficients.T
-        points = np.asarray(points, dtype=float)
-        theta = np.mod(2.0 * pi * (points @ np.linalg.inv(geometry.lattice)) + pi, 2.0 * pi) - pi
-        smooth = finufft.nufft3d2(
-            np.ascontiguousarray(theta[:, 0]),
-            np.ascontiguousarray(theta[:, 1]),
-            np.ascontiguousarray(theta[:, 2]),
-            grid,
-            eps=1.0e-12,
-            isign=1,
-            nthreads=1,
-        )
-        return contract("pi,ij->pj", reference, self.boundary_inverse) + (
-            smooth.T * np.exp(1j * (points @ geometry.k))[:, None]
-        )
+
+    theta = np.mod(2.0 * pi * (points @ np.linalg.inv(geometry.lattice)) + pi, 2.0 * pi) - pi
+    smooth = finufft.nufft3d2(
+        np.ascontiguousarray(theta[:, 0]),
+        np.ascontiguousarray(theta[:, 1]),
+        np.ascontiguousarray(theta[:, 2]),
+        grid,
+        eps=1.0e-12,
+        isign=1,
+        nthreads=1,
+    )
+    values = smooth.reshape(len(samples), basis_size, len(points)).transpose(0, 2, 1)
+    values *= np.exp(1j * (points @ geometry.k))[None, :, None]
+    for sample, layer in zip(samples, values, strict=True):
+        layer += contract("pi,ij->pj", reference_values, sample.boundary_inverse)
+    return values
