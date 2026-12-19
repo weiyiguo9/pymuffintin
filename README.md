@@ -215,6 +215,31 @@ E_{\mathrm{es}} &= \tfrac12\langle T,V_T\rangle + \langle L,V_T\rangle
 \end{aligned}
 ```
 
+### LDA-PW92 radial XC overlay
+
+`pymuffintin.mto.mt_bdmk_xc.evaluate_xc` uses a real periodic valence
+field and the same spherical number-density tables as the electrostatic
+split. It requires a native build exposing `evaluate_xc_points`. Pass
+nonoverlapping partition radii inside the hard spheres and a Lebedev
+angular order. The result provides `energy`, `density_potential_integral`
+and `evaluate(points)` for the pointwise potential, all in Hartree.
+
+For either $F(n)=n\varepsilon_{\mathrm{xc}}(n)$ or $F(n)=nV_{\mathrm{xc}}(n)$,
+let $\Delta F=F(n_v+\sum_R n_{c,R})-F(n_v)$. Integrate the smooth term
+once and partition only the nonlinear difference:
+
+```math
+Q_{\mathrm{tree}}\left[F(n_v)+\left(1-\sum_R w_R\right)\Delta F\right]
++ \sum_R Q_{R,\mathrm{radial}}\left[w_R\Delta F\right].
+```
+
+The window is the complement of the regularized incomplete beta function
+$I_x(6,7)$ with $x=\min(1,r^2/R^2)$ for partition radius $R$. It suppresses
+the cusp in the tree integrand without truncating physical core tails.
+All kernel calls use the total density appropriate to the term; the native
+energy output is already an energy per volume. The pointwise potential
+uses the full density regardless of the integration windows.
+
 ## MTO interpolation laboratory
 
 `pymuffintin.mto` implements the pure-Python
