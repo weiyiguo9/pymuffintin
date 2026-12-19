@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 
 from pymuffintin.mto.density import ScalarRadialSamples
-from pymuffintin.mto.electrons import fermi_dirac_occupations, solve_nmto_bands
+from pymuffintin.mto.electrons import (
+    fermi_dirac_occupations,
+    nmto_density_matrices,
+    solve_nmto_bands,
+)
 from pymuffintin.mto.kink import build_kink_mesh
 from pymuffintin.mto.nmto import build_nmto
 from pymuffintin.mto.omt import overlap_fractions
@@ -89,12 +93,13 @@ def continuity_probe(equation: str) -> tuple[np.ndarray, np.ndarray]:
     ))
     bands = solve_nmto_bands((result,))
     weights = np.ones(1)
+    occupations = fermi_dirac_occupations(bands.energies, weights, 1.0, 0.02)
+    density_matrices = nmto_density_matrices(bands, occupations)
     evaluator = PeriodicNmtoBasisEvaluator(
         direct_lattice=geometry.lattice, site_fractional=np.full((1, 3), 0.5),
         muffin_tin_radii=geometry.radii, channels=geometry.channels,
         energies=energies, interstitial_energies=energies,
         k_cartesian=geometry.k[None], k_weights=weights, results=(result,),
-        bands=bands, occupations=fermi_dirac_occupations(bands.energies, weights, 1.0, 0.02),
         periodic_samples=(samples,), radial_samples={(0, 0): radial},
         symmetry=None, potential_sphere_radii=np.array([outer]),
     )
@@ -107,7 +112,7 @@ def continuity_probe(equation: str) -> tuple[np.ndarray, np.ndarray]:
     sides = np.array([-1.0, 1.0])
     radii = np.array([hard, outer])[:, None, None] + h * sides[:, None] * nodes
     points = geometry.sites[0] + radii.reshape(-1, 1) * np.array([0.6, 0.0, 0.8])
-    density = evaluator.density(points).reshape(radii.shape)
+    density = evaluator.density(points, density_matrices).reshape(radii.shape)
     moments = np.eye(5)[:, :3] * [1.0, 1.0, 2.0]
     stencil = np.linalg.solve(np.vander(nodes, increasing=True).T, moments)
     limits = (density @ stencil) / (h * sides[:, None]) ** np.arange(3)

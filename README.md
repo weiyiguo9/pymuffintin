@@ -363,6 +363,37 @@ using `g-cutoff = 5.0 Bohr^-1`; the two differ by less than 2 mHa. These are
 same-checkpoint representation-pipeline regressions, not material or cross-code
 accuracy claims.
 
+### Sampling a periodic NMTO basis
+
+`PeriodicNmtoBasisEvaluator` in `pymuffintin.mto` is independent of
+occupations. Its inputs include the reference NMTO matrices and sampled
+partial waves, not bands or occupations. All point arguments are Cartesian
+coordinates in bohr with shape `(point, 3)`. The index `k_index` selects
+one row of `k_cartesian`.
+
+| Method | Result |
+|---|---|
+| `basis_values(points, k_index)` | Interpolated large `(point, basis)` and small `(point, 4, basis)` components |
+| `basis_values_and_shell_pieces(points, k_index)` | The same two arrays plus per-image `(site, indices, distances, well_large, well_small)` for reference subtraction |
+| `raw_density(points, density_matrices)` | Scalar density summed over k with the evaluator's weights |
+| `density(points, density_matrices)` | The same density averaged over the active crystal symmetries |
+
+Supply `nmto_density_matrices(bands, occupations)` after diagonalizing the
+corrected Hamiltonian. These matrices do not include k weights. The basis
+uses the Lagrange matrices of the reference problem, which the potential
+correction does not modify. Each point block shares real-space reference
+layers across k and uses one single-threaded type-2 NUFFT per k for all
+energy nodes.
+
+`NmtoScfResult.represented_valence_history` records the electron count
+before scaling; `projection_charge_error_history` subtracts the occupied
+valence count from it. The latter includes Fourier projection error.
+For a separate overlap diagnostic, `mto.full_potential.quadrature_overlap`
+integrates the large and small components on the physical quadrature.
+It does not replace the kink overlap. `correction_antihermitian_norm_history`
+stores the Frobenius norm of the correction minus its adjoint before
+projection, indexed by iteration and k point.
+
 ### MPI NMTO-SCF
 
 Install the optional dependencies with `pip install -e ".[nmto,mpi]"` and pass
@@ -385,12 +416,16 @@ return `None`. Consume results and create restart checkpoints on rank 0.
 The application owns MPI initialization/finalization and output; the solver
 does not initialize a second native MPI scheduler or write checkpoints.
 
-Periodic USW construction and k-point NMTO solves are rank-distributed.
-Full-potential integration and density sampling use independent work blocks.
-Numerical buffers use MPI-3 shared windows (one copy per shared-memory domain), with
-inter-node transfers performed by node leaders. Node and leader communicators
-are created once per SCF run. Iteration windows are freed before the next
-iteration; returned results do not borrow their storage.
+Rank `i % size` owns k point `i`. Owners write disjoint k-major slices,
+using prefix offsets for variable plane-wave counts. MPI-3 windows hold
+one copy per shared-memory domain; node leaders handle inter-node transfers.
+Periodic geometry, symmetry tables and communicators live for the SCF run.
+Energy samples and NMTO matrices live in iteration windows, freed after
+mixing or on exit. Returned results do not borrow their storage.
+
+Full-potential integration accumulates one partial matrix per rank and k
+point. Rank zero sums them in rank order before Hermitian projection.
+Density sampling partitions the point blocks independently.
 
 Occupations use the complete weighted spectrum and a common chemical
 potential. Interstitial density coefficients use the serial uniform-grid FFT,

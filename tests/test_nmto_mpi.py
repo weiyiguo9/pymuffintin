@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from pymuffintin.mto.parallel import NmtoParallel
-from pymuffintin.mto.scf import _solve_nmto_iteration
+from pymuffintin.mto.scf import _prepare_periodic_basis, _solve_nmto_iteration
 
 
 LIBMUFFINTIN = Path(__file__).resolve().parents[2] / "libmuffintin"
@@ -168,22 +168,37 @@ def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
     phases = []
 
     def timing(phase, seconds):
-        if phase.startswith("radial"):
+        if phase.startswith(("radial", "nmto.bands.")):
             phases.append(phase)
 
-    serial = _solve_nmto_iteration(scf_input, potential, core, timing=timing)
-    assert phases == [preparation, "radial.solve"]
+    geometries, weights, tables = _prepare_periodic_basis(scf_input, None)
+    serial = _solve_nmto_iteration(
+        scf_input, potential, core, geometries=geometries, k_weights=weights,
+        symmetry_tables=tables, timing=timing,
+    )
+    expected_phases = [preparation, "radial.solve", "nmto.bands.corrected"]
+    assert phases == expected_phases
     phases.clear()
     serial_projected = {key: value.copy() for key, value in projected.items()}
     with NmtoParallel(comm) as parallel:
+        shared, weights, tables = _prepare_periodic_basis(scf_input, parallel)
+        for packed, expected in zip(shared, geometries, strict=True):
+            assert not packed.form_factors.flags.writeable
+            np.testing.assert_array_equal(packed.reciprocal_indices, expected.reciprocal_indices)
+            np.testing.assert_allclose(
+                packed.form_factors, expected.form_factors, rtol=1e-10, atol=1e-12
+            )
         distributed = _solve_nmto_iteration(
             scf_input,
             potential if comm.rank == 0 else None,
             core if comm.rank == 0 else None,
+            geometries=shared,
+            k_weights=weights,
+            symmetry_tables=tables,
             parallel=parallel,
             timing=timing,
         )
-        assert phases == ([preparation, "radial.solve"] if comm.rank == 0 else [])
+        assert phases == (expected_phases if comm.rank == 0 else [])
         if comm.rank == 0:
             distributed_density = _export_density(distributed.output_density)
         else:
@@ -193,6 +208,12 @@ def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
         assert np.all(np.isfinite(projected[key]))
         np.testing.assert_allclose(projected[key], reference, rtol=1.0e-10, atol=1.0e-12)
 
+    np.testing.assert_allclose(
+        distributed.correction_antihermitian_norms,
+        serial.correction_antihermitian_norms,
+        rtol=1.0e-10,
+        atol=1.0e-12,
+    )
     np.testing.assert_allclose(
         distributed.bands.energies,
         serial.bands.energies,

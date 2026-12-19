@@ -65,17 +65,25 @@ class NmtoParallel:
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         from mpi4py import MPI
 
-        self.release_windows()
+        self._release_windows(0)
         if self.leaders != MPI.COMM_NULL:
             self.leaders.Free()
         self.node.Free()
 
-    def release_windows(self) -> None:
-        """Free shared buffers collectively, retaining the run's communicators."""
-        for _, window in reversed(self._windows.values()):
+    @contextmanager
+    def iteration_windows(self) -> Iterator[None]:
+        """Release iteration buffers while keeping the run's geometry views valid."""
+        retained = len(self._windows)
+        try:
+            yield
+        finally:
+            self._release_windows(retained)
+
+    def _release_windows(self, retained: int) -> None:
+        while len(self._windows) > retained:
+            _, (_, window) = self._windows.popitem()
             window.Unlock_all()
             window.Free()
-        self._windows.clear()
 
     def indices(self, count: int) -> range:
         return range(self.rank, count, self.size)

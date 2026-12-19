@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import chain
 from math import pi
 from typing import TYPE_CHECKING, Mapping
 
@@ -18,6 +19,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..tensor import contract
+from .density import uniform_grid
 from .omt import OmtShellReference
 from .periodic_density import PeriodicNmtoBasisEvaluator, nearest_sites
 from .usw import (
@@ -33,6 +35,7 @@ if TYPE_CHECKING:
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
+_QUADRATURE_BLOCK_SIZE = 8192
 
 
 @dataclass(frozen=True)
@@ -82,9 +85,7 @@ def sample_potential_fields(
 
     vectors = np.asarray(potential_export["g_vectors"], dtype=np.int64)
     components = np.asarray(potential_export["components"], dtype=np.complex128)
-    counts = 2 * np.max(np.abs(vectors), axis=0) + 3
-    axes = [(np.arange(count) + 0.5) / count for count in counts]
-    fractional = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape((-1, 3))
+    counts, fractional = uniform_grid(vectors)
     points = fractional @ direct_lattice
     fourier_grid = np.zeros(tuple(counts), dtype=np.complex128)
     indices = tuple((vectors % counts).T)
@@ -178,6 +179,41 @@ def sample_potential_fields(
         full_potential=tuple(full_by_site),
         spherical=tuple(spherical_by_site),
     )
+
+
+def quadrature_overlap(
+    evaluator: PeriodicNmtoBasisEvaluator,
+    samples: PotentialSamples,
+) -> ComplexArray:
+    """Integrate the physical basis overlap on the full-potential quadrature.
+
+    The k-major diagnostic uses the same exterior grid and hard-sphere
+    points and bare quadrature weights, with all four KH small components.
+    It includes any shell augmentation of the orbitals, but not the separate
+    shell integrals for reference-potential subtraction. It does not change
+    the kink overlap used by the solver.
+    """
+
+    basis_size = len(evaluator.site_fractional) * len(evaluator.channels)
+    k_count = len(evaluator.k_cartesian)
+    overlap = np.zeros((k_count, basis_size, basis_size), dtype=np.complex128)
+    interstitial = (
+        samples.interstitial_points,
+        np.full(len(samples.interstitial_points), samples.volume_weight),
+    )
+    spheres = (
+        (samples.sphere_points(site), samples.sphere_weights(site))
+        for site in range(len(samples.site_centers))
+    )
+    for points, weights in chain((interstitial,), spheres):
+        for start in range(0, len(points), _QUADRATURE_BLOCK_SIZE):
+            block = slice(start, start + _QUADRATURE_BLOCK_SIZE)
+            for k_index in range(k_count):
+                large, small = evaluator.basis_values(points[block], k_index)
+                overlap[k_index] += contract(
+                    "pa,p,pb->ab", large.conj(), weights[block], large
+                ) + contract("pca,p,pcb->ab", small.conj(), weights[block], small)
+    return overlap
 
 
 @dataclass(frozen=True)
@@ -428,7 +464,7 @@ def raw_full_potential_corrections(
         prepared = _FullPotentialQuadrature(volume_weight=float(volume_weight[0]), **arrays)
 
     shells = reference is not None and reference.has_any_shell
-    block_size = 8192
+    block_size = min(_QUADRATURE_BLOCK_SIZE, evaluator.reference_block_size)
     tasks = [
         ("interstitial", -1, start, min(start + block_size, len(prepared.interstitial_points)))
         for start in range(0, len(prepared.interstitial_points), block_size)
@@ -450,29 +486,31 @@ def raw_full_potential_corrections(
             for start in range(0, len(points), block_size)
         )
 
-    shape = (len(evaluator.k_cartesian), basis_size, basis_size)
+    k_cartesian = evaluator.k_cartesian
+    geometry = evaluator.periodic_samples[0][0].geometry
+    shape = (len(k_cartesian), basis_size, basis_size)
     if parallel is None:
-        corrections = np.zeros(shape, dtype=np.complex128)
+        target = np.zeros(shape, dtype=np.complex128)
         task_indices = range(len(tasks))
-        partials = None
     else:
-        corrections = None
+        partials = parallel.shared_array((parallel.size, *shape), np.complex128)
+        target = partials[parallel.rank]
         task_indices = parallel.indices(len(tasks))
-        partials = parallel.shared_array((len(tasks), *shape), np.complex128)
 
     stage = nullcontext() if parallel is None else parallel.local_stage()
     with stage:
+        if parallel is not None:
+            target.fill(0.0)
         for task_index in task_indices:
             kind, site, start, stop = tasks[task_index]
-            target = corrections if partials is None else partials[task_index]
-            if partials is not None:
-                target.fill(0.0)
             if kind == "shell":
                 shell_site, shell_points, shell_weights = shell_quadratures[site]
                 block = slice(start, stop)
-                for k_index in range(len(evaluator.k_cartesian)):
-                    large, small, pieces = evaluator._basis_values_and_shell_pieces(
-                        shell_points[block], k_index
+                points = shell_points[block]
+                layers = geometry.reference_values(points, k_cartesian=k_cartesian)
+                for k_index in range(len(k_cartesian)):
+                    large, small, pieces = evaluator.basis_values_and_shell_pieces(
+                        points, k_index, reference_values=layers[k_index]
                     )
                     for piece_site, indices, _, piece_large, piece_small in pieces:
                         if piece_site != shell_site:
@@ -486,18 +524,20 @@ def raw_full_potential_corrections(
                 continue
             if kind == "interstitial":
                 block = slice(start, stop)
+                points = prepared.interstitial_points[block]
                 weights = prepared.interstitial_weights[block]
-                for k_index in range(len(evaluator.k_cartesian)):
+                layers = geometry.reference_values(points, k_cartesian=k_cartesian)
+                for k_index in range(len(k_cartesian)):
                     if not shells:
-                        large, _ = evaluator._basis_values(
-                            prepared.interstitial_points[block], k_index
+                        large, _ = evaluator.basis_values(
+                            points, k_index, reference_values=layers[k_index]
                         )
                         target[k_index] += contract(
                             "pa,p,pb->ab", large.conj(), weights, large
                         )
                         continue
-                    large, small = evaluator._basis_values(
-                        prepared.interstitial_points[block], k_index
+                    large, small = evaluator.basis_values(
+                        points, k_index, reference_values=layers[k_index]
                     )
                     target[k_index] += contract(
                         "pa,p,pb->ab", large.conj(), weights, large
@@ -519,7 +559,8 @@ def raw_full_potential_corrections(
                 prepared.site_centers[site]
                 + radii[radial_indices, None] * prepared.directions[angular_indices]
             )
-            for k_index in range(len(evaluator.k_cartesian)):
+            layers = geometry.reference_values(sphere_points, k_cartesian=k_cartesian)
+            for k_index in range(len(k_cartesian)):
                 active, own_small = _active_sphere_values(
                     evaluator,
                     site,
@@ -529,7 +570,9 @@ def raw_full_potential_corrections(
                     k_index,
                 )
                 if not shells:
-                    large, _ = evaluator._basis_values(sphere_points, k_index)
+                    large, _ = evaluator.basis_values(
+                        sphere_points, k_index, reference_values=layers[k_index]
+                    )
                     target[k_index] += (
                         contract(
                             "pa,p,pb->ab", large.conj(), full_weights[start:stop], large
@@ -548,7 +591,9 @@ def raw_full_potential_corrections(
                         )
                     )
                     continue
-                large, small = evaluator._basis_values(sphere_points, k_index)
+                large, small = evaluator.basis_values(
+                    sphere_points, k_index, reference_values=layers[k_index]
+                )
                 target[k_index] += (
                     contract("pa,p,pb->ab", large.conj(), full_weights[start:stop], large)
                     + contract("pca,p,pcb->ab", small.conj(), full_weights[start:stop], small)
@@ -558,13 +603,15 @@ def raw_full_potential_corrections(
                     )
                 )
 
-    if parallel is not None:
-        parallel.publish(partials)
-        source = None
-        with parallel.local_stage():
-            if parallel.rank == 0:
-                source = np.zeros(shape, dtype=np.complex128)
-                for task_index in range(len(tasks)):
-                    source += partials[task_index]
-        corrections = parallel.broadcast_array(source)
-    return corrections
+    if parallel is None:
+        return target
+
+    # The leading axis has one slot per global rank, which also sets the sum order.
+    parallel.publish(partials)
+    source = None
+    with parallel.local_stage():
+        if parallel.rank == 0:
+            source = np.zeros(shape, dtype=np.complex128)
+            for partial in partials:
+                source += partial
+    return parallel.broadcast_array(source)

@@ -5,6 +5,7 @@ import numpy as np
 from pymuffintin.mto.density import (
     ScalarRadialSamples,
     assemble_nmto_regional_density,
+    build_density_symmetry_tables,
 )
 from pymuffintin.mto.usw import (
     RealHarmonic,
@@ -47,18 +48,11 @@ def test_constant_density_projects_to_periodic_g0_and_muffin_tin_monopole() -> N
 
     class Evaluator:
         direct_lattice = 4.0 * np.eye(3)
-        site_fractional = np.array([[0.5, 0.5, 0.5]])
-        muffin_tin_radii = np.array([0.8])
         radial_samples = {(0, 0): radial}
-        symmetry = None
 
         @staticmethod
-        def _nearest_sites(points):
-            return np.zeros_like(points), np.zeros(len(points), dtype=np.int64)
-
-        @staticmethod
-        def _raw_density(points):
-            return np.full(len(points), density_value)
+        def raw_density(points, density_matrices):
+            return np.full(len(points), density_matrices[0, 0, 0])
 
     captured = {}
 
@@ -70,14 +64,23 @@ def test_constant_density_projects_to_periodic_g0_and_muffin_tin_monopole() -> N
     g_vectors = np.array(
         [[-1, 0, 0], [0, 0, 0], [1, 0, 0]], dtype=np.int64
     )
+    evaluator = Evaluator()
+    symmetry_tables = build_density_symmetry_tables(
+        g_vectors,
+        density_l_max=0,
+        site_fractional=np.array([[0.5, 0.5, 0.5]]),
+        direct_lattice=evaluator.direct_lattice,
+        symmetry=None,
+        symmetry_operation_indices=None,
+    )
 
     assemble_nmto_regional_density(
         native,
         structure=object(),
         field_layout=object(),
-        g_vectors=g_vectors,
-        density_l_max=0,
-        evaluator=Evaluator(),
+        evaluator=evaluator,
+        density_matrices=np.full((1, 1, 1), density_value),
+        symmetry_tables=symmetry_tables,
     )
 
     interstitial = captured["args"][3][0]

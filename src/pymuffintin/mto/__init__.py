@@ -77,6 +77,7 @@ from .electrons import (
     sample_nmto_density,
     solve_nmto_bands,
 )
+from .periodic_density import PeriodicNmtoBasisEvaluator
 if TYPE_CHECKING:
     from .scf import BdmkSettings, NmtoScfInput, NmtoScfResult, NmtoScfSettings
 
@@ -100,6 +101,7 @@ __all__ = [
     "OmtFit",
     "OmtFitDiagnostics",
     "OmtShellReference",
+    "PeriodicNmtoBasisEvaluator",
     "RealHarmonic",
     "VdCoefficients",
     "bare_structure_matrix",

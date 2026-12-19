@@ -3,7 +3,7 @@ import pytest
 
 from pymuffintin.mto.kink import BoundaryJets, build_kink_mesh
 from pymuffintin.mto.nmto import build_nmto
-from pymuffintin.mto.periodic import PeriodicUswGeometry
+from pymuffintin.mto.periodic import PeriodicUswGeometry, evaluate_energy_nodes
 from pymuffintin.mto.usw import (
     RealHarmonic,
     _regular_bessel_with_energy_derivative,
@@ -93,6 +93,26 @@ def test_reference_boundary_projection_and_bloch_covariance(geometry) -> None:
         translated, np.exp(1j * (translation @ geometry.k)) * values,
         rtol=2.0e-8, atol=2.0e-9,
     )
+
+
+def test_batched_nodes_share_one_nufft_and_real_space_layers(geometry, monkeypatch) -> None:
+    finufft = pytest.importorskip("finufft")
+    points = np.array([[0.8, 0.9, 1.0], [1.7, 0.8, 1.1], [2.8, 3.0, 2.4]])
+    samples = tuple(geometry.sample(energy) for energy in (-0.2, -0.05, 0.17))
+    expected = np.stack([sample.evaluate(points) for sample in samples])
+    layers = geometry.reference_values(points, k_cartesian=np.stack((geometry.k, -geometry.k)))
+    np.testing.assert_allclose(layers[1], layers[0].conj(), rtol=1e-12, atol=1e-12)
+    transform = finufft.nufft3d2
+    batches = []
+
+    def count_batch(x, y, z, grid, **kwargs):
+        batches.append(grid.shape[0])
+        return transform(x, y, z, grid, **kwargs)
+
+    monkeypatch.setattr(finufft, "nufft3d2", count_batch)
+    actual = evaluate_energy_nodes(samples, points, reference_values=layers[0])
+    assert batches == [len(samples) * expected.shape[2]]
+    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
 
 def test_n1_constant_potential_has_positive_overlap_and_free_eigenvalue() -> None:
@@ -216,8 +236,6 @@ def _free_shell_evaluator(shell_difference):
             k_cartesian=geometry.k[None, :],
             k_weights=np.ones(1),
             results=(result,),
-            bands=None,
-            occupations=None,
             periodic_samples=(samples,),
             radial_samples={(0, 0): radial(with_shell)},
             symmetry=None,
@@ -245,8 +263,8 @@ def test_shell_augmentation_is_inert_for_a_free_well_and_adds_the_shell_differen
             center + 0.9 * direction + geometry.lattice[0],  # shell of a periodic image
         ]
     )
-    large_plain, small_plain = plain._basis_values(points, 0)
-    large_shell, small_shell, pieces = shelled._basis_values_and_shell_pieces(points, 0)
+    large_plain, small_plain = plain.basis_values(points, 0)
+    large_shell, small_shell, pieces = shelled.basis_values_and_shell_pieces(points, 0)
     np.testing.assert_allclose(large_shell, large_plain, rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(small_shell, small_plain, atol=1e-15)
     assert len(pieces) == 1
@@ -272,8 +290,8 @@ def test_shell_augmentation_is_inert_for_a_free_well_and_adds_the_shell_differen
 
     bump = lambda r: 0.05 * (r - outer) ** 2
     plain2, shelled2, *_ = _free_shell_evaluator(bump)
-    large_plain2, _ = plain2._basis_values(points, 0)
-    large_shell2, _, pieces2 = shelled2._basis_values_and_shell_pieces(points, 0)
+    large_plain2, _ = plain2.basis_values(points, 0)
+    large_shell2, _, pieces2 = shelled2.basis_values_and_shell_pieces(points, 0)
     difference = large_shell2 - large_plain2
     np.testing.assert_allclose(difference[[0, 3]], 0.0, atol=1e-13)
     radial2 = shelled2.radial_samples[(0, 0)]
@@ -282,3 +300,10 @@ def test_shell_augmentation_is_inert_for_a_free_well_and_adds_the_shell_differen
     )[:, :, None]
     expected = interpolate_nmto_basis(expected_nodes * phase[None, :, None], result.lagrange_matrices)
     np.testing.assert_allclose(difference[indices], expected, rtol=1e-8, atol=1e-12)
+    density_matrices = np.array([[[0.4]]])
+    np.testing.assert_allclose(
+        shelled2.density(points, density_matrices),
+        0.4 * np.abs(large_shell2[:, 0]) ** 2,
+        rtol=1e-10,
+        atol=1e-12,
+    )

@@ -18,15 +18,16 @@ from numpy.typing import NDArray
 from ..symmetry import SymmetryDataset
 from ..tensor import contract
 from .density import ScalarRadialSamples
-from .electrons import NmtoBands, NmtoOccupations, interpolate_nmto_basis, nmto_density_matrices
+from .electrons import NumericArray, interpolate_nmto_basis
 from .nmto import NmtoResult
-from .periodic import PeriodicUswSample
+from .periodic import PeriodicUswSample, evaluate_energy_nodes
 from .shell import sphere_images
 from .usw import RealHarmonic, free_radial_ratio, real_spherical_harmonics_with_gradients
 
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
+ShellPiece = tuple[int, NDArray[np.int64], FloatArray, ComplexArray, ComplexArray]
 
 
 def nearest_sites(
@@ -81,7 +82,7 @@ def nearest_sites(
 
 @dataclass(frozen=True)
 class PeriodicNmtoBasisEvaluator:
-    """One common periodic orbital representation for bands and density.
+    """One occupation-free periodic orbital representation for bands and density.
 
     ``periodic_samples`` is k-major, then energy-major.  The small-component
     representation has four components: its scalar radial amplitude and
@@ -98,20 +99,26 @@ class PeriodicNmtoBasisEvaluator:
     k_cartesian: FloatArray
     k_weights: FloatArray
     results: tuple[NmtoResult, ...]
-    bands: NmtoBands
-    occupations: NmtoOccupations
     periodic_samples: tuple[tuple[PeriodicUswSample, ...], ...]
     radial_samples: Mapping[tuple[int, int], ScalarRadialSamples]
     symmetry: SymmetryDataset | None
     symmetry_operation_indices: NDArray[np.int64] | None = None
     potential_sphere_radii: FloatArray | None = None
 
-    def density(self, points: FloatArray) -> FloatArray:
-        """Evaluate the symmetry-projected scalar valence density."""
+    @property
+    def reference_block_size(self) -> int:
+        """Limit each all-k reference-envelope array to about 64 MiB."""
+
+        basis_size = len(self.site_fractional) * len(self.channels)
+        bytes_per_point = np.dtype(np.complex128).itemsize * len(self.k_cartesian) * basis_size
+        return max(1, (64 * 1024**2) // bytes_per_point)
+
+    def density(self, points: FloatArray, density_matrices: NumericArray) -> FloatArray:
+        """Evaluate the symmetry-projected density for the supplied NMTO matrices."""
 
         sample_points = np.asarray(points, dtype=np.float64)
         if self.symmetry is None:
-            return self._raw_density(sample_points)
+            return self.raw_density(sample_points, density_matrices)
         fractional = np.mod(sample_points @ np.linalg.inv(self.direct_lattice), 1.0)
         result = np.zeros(len(sample_points), dtype=np.float64)
         operations = self._symmetry_operations()
@@ -122,7 +129,7 @@ class PeriodicNmtoBasisEvaluator:
                 np.mod((fractional - translation) @ np.linalg.inv(rotation).T, 1.0)
                 @ self.direct_lattice
             )
-            result += self._raw_density(transformed)
+            result += self.raw_density(transformed, density_matrices)
         return result / len(operations)
 
     def _symmetry_operations(self) -> NDArray[np.int64]:
@@ -132,32 +139,50 @@ class PeriodicNmtoBasisEvaluator:
             return np.arange(len(self.symmetry.rotations), dtype=np.int64)
         return np.unique(self.symmetry_operation_indices)
 
-    def _raw_density(self, points: FloatArray) -> FloatArray:
-        density_matrices = nmto_density_matrices(self.bands, self.occupations)
-        density = np.zeros(len(points), dtype=np.float64)
-        for k_index, weight in enumerate(self.k_weights):
-            large, small = self._basis_values(points, k_index)
-            values = contract(
-                "pa,ab,pb->p", large, density_matrices[k_index], large.conj()
-            ) + contract(
-                "pca,ab,pcb->p", small, density_matrices[k_index], small.conj()
-            )
-            density += weight * values.real
+    def raw_density(self, points: FloatArray, density_matrices: NumericArray) -> FloatArray:
+        """Evaluate unprojected density with matrices from ``nmto_density_matrices``."""
+
+        sample_points = np.asarray(points, dtype=np.float64)
+        density = np.zeros(len(sample_points), dtype=np.float64)
+        geometry = self.periodic_samples[0][0].geometry
+        block_size = self.reference_block_size
+        for start in range(0, len(sample_points), block_size):
+            block = slice(start, start + block_size)
+            block_points = sample_points[block]
+            layers = geometry.reference_values(block_points, k_cartesian=self.k_cartesian)
+            for k_index, weight in enumerate(self.k_weights):
+                large, small = self.basis_values(
+                    block_points, k_index, reference_values=layers[k_index]
+                )
+                values = contract(
+                    "pa,ab,pb->p", large, density_matrices[k_index], large.conj()
+                ) + contract(
+                    "pca,ab,pcb->p", small, density_matrices[k_index], small.conj()
+                )
+                density[block] += weight * values.real
         return density
 
-    def _basis_values(self, points: FloatArray, k_index: int) -> tuple[ComplexArray, ComplexArray]:
-        """Evaluate augmented energy-node orbitals before NMTO interpolation."""
+    def basis_values(
+        self,
+        points: FloatArray,
+        k_index: int,
+        *,
+        reference_values: ComplexArray | None = None,
+    ) -> tuple[ComplexArray, ComplexArray]:
+        """Return interpolated large ``(point, basis)`` and small ``(point, 4, basis)`` orbitals."""
 
-        large, small, _ = self._basis_values_and_shell_pieces(points, k_index)
+        large, small, _ = self._evaluate_basis(
+            points, k_index, include_shell_pieces=False, reference_values=reference_values
+        )
         return large, small
 
-    def _basis_values_and_shell_pieces(
-        self, points: FloatArray, k_index: int
-    ) -> tuple[
-        ComplexArray,
-        ComplexArray,
-        tuple[tuple[int, NDArray[np.int64], FloatArray, ComplexArray, ComplexArray], ...],
-    ]:
+    def basis_values_and_shell_pieces(
+        self,
+        points: FloatArray,
+        k_index: int,
+        *,
+        reference_values: ComplexArray | None = None,
+    ) -> tuple[ComplexArray, ComplexArray, tuple[ShellPiece, ...]]:
         """Evaluate augmented orbitals and the shell well pieces they contain.
 
         Inside its hard sphere every orbital's own active partial wave
@@ -171,20 +196,31 @@ class PeriodicNmtoBasisEvaluator:
         whose reference potential is that site's spherical well.
         """
 
+        return self._evaluate_basis(
+            points, k_index, include_shell_pieces=True, reference_values=reference_values
+        )
+
+    def _evaluate_basis(
+        self,
+        points: FloatArray,
+        k_index: int,
+        *,
+        include_shell_pieces: bool,
+        reference_values: ComplexArray | None,
+    ) -> tuple[ComplexArray, ComplexArray, tuple[ShellPiece, ...]]:
         sample_points = np.asarray(points, dtype=np.float64)
         samples = self.periodic_samples[k_index]
-        reference_values = samples[0].geometry.reference_values(sample_points)
-        large_nodes = np.stack(
-            tuple(sample.evaluate(sample_points, reference_values=reference_values) for sample in samples)
-        )
+        large_nodes = evaluate_energy_nodes(samples, sample_points, reference_values=reference_values)
+        basis_size = large_nodes.shape[-1]
         small_nodes = np.zeros(
-            (len(samples), len(sample_points), 4, large_nodes.shape[-1]),
+            (len(samples), len(sample_points), 4, basis_size),
             dtype=np.complex128,
         )
         displacements, sphere_sites = nearest_sites(
             sample_points, self.direct_lattice, self.site_fractional, self.muffin_tin_radii
         )
         site_cartesian = self.site_fractional @ self.direct_lattice
+        channel_groups = samples[0].geometry.channel_groups
         for site in range(len(self.site_fractional)):
             selected = sphere_sites == site
             if not np.any(selected):
@@ -195,33 +231,39 @@ class PeriodicNmtoBasisEvaluator:
                 local_displacements, self.channels
             )
             image_translations = sample_points[selected] - local_displacements - site_cartesian[site]
-            phase = np.exp(1j * (image_translations @ self.k_cartesian[k_index]))
-            for local, channel in enumerate(self.channels):
-                radial = self.radial_samples[(site, channel.l)]
-                column = site * len(self.channels) + local
-                interpolation_radii = np.clip(radii, radial.mesh_radii[0], radial.mesh_radii[-1])
-                atomic_large_rows = radial.large_interpolant(interpolation_radii)
-                atomic_small_rows = radial.small_interpolant(interpolation_radii)
-                tangential_rows = radial.tangential_interpolant(interpolation_radii)
-                for node, energy in enumerate(self.interstitial_energies):
-                    boundary = radial.boundary_values[node]
-                    atomic_large = atomic_large_rows[node] / boundary
-                    atomic_small = atomic_small_rows[node] / boundary
-                    tangential = tangential_rows[node] / boundary
-                    if channel.l > 0:
-                        atomic_large[radii == 0.0] = 0.0
-                    if channel.l != 1:
-                        atomic_small[radii == 0.0] = 0.0
-                        tangential[radii == 0.0] = 0.0
-                    regular = free_radial_ratio(
-                        channel.l, float(energy), radii, float(self.muffin_tin_radii[site])
+            phase = np.exp(1j * (image_translations @ self.k_cartesian[k_index]))[None, :]
+            origin = radii == 0.0
+            hard_radius = float(self.muffin_tin_radii[site])
+            for l, local_channels in channel_groups:
+                radial = self.radial_samples[(site, l)]
+                clipped = np.clip(radii, radial.mesh_radii[0], radial.mesh_radii[-1])
+                boundary = radial.boundary_values[:, None]
+                atomic_large = radial.large_interpolant(clipped) / boundary
+                atomic_small = radial.small_interpolant(clipped) / boundary
+                tangential = radial.tangential_interpolant(clipped) / boundary
+                if l > 0:
+                    atomic_large[:, origin] = 0.0
+                if l != 1:
+                    atomic_small[:, origin] = 0.0
+                    tangential[:, origin] = 0.0
+                regular = np.stack([
+                    free_radial_ratio(l, float(energy), radii, hard_radius)
+                    for energy in self.interstitial_energies
+                ])
+                difference = atomic_large - regular
+                tangential_phase = (phase * tangential)[:, :, None]
+                for local in local_channels:
+                    column = site * len(self.channels) + local
+                    angular_phase = phase * angular[:, local]
+                    large_nodes[:, selected, column] += angular_phase * difference
+                    small_column = small_nodes[..., column]
+                    small_column[:, selected, 0] += angular_phase * atomic_small
+                    small_column[:, selected, 1:] += (
+                        tangential_phase * angular_gradients[:, :, local]
                     )
-                    large_nodes[node, selected, column] += phase * angular[:, local] * (atomic_large - regular)
-                    small_nodes[node, selected, 0, column] += phase * angular[:, local] * atomic_small
-                    small_nodes[node, selected, 1:, column] += (
-                        (phase * tangential)[:, None] * angular_gradients[:, :, local]
-                    )
-        shell_nodes = []
+
+        lagrange = self.results[k_index].lagrange_matrices
+        pieces: list[ShellPiece] = []
         if self.potential_sphere_radii is not None and np.any(
             np.asarray(self.potential_sphere_radii) > self.muffin_tin_radii
         ):
@@ -241,50 +283,51 @@ class PeriodicNmtoBasisEvaluator:
                 image_translations = (
                     sample_points[indices] - shell_displacements - site_cartesian[site]
                 )
-                phase = np.exp(1j * (image_translations @ self.k_cartesian[k_index]))
-                piece_large = np.zeros(
-                    (len(samples), len(indices), large_nodes.shape[-1]), dtype=np.complex128
-                )
-                piece_small = np.zeros(
-                    (len(samples), len(indices), 4, large_nodes.shape[-1]), dtype=np.complex128
-                )
-                for local, channel in enumerate(self.channels):
-                    radial = self.radial_samples[(site, channel.l)]
-                    column = site * len(self.channels) + local
+                phase = np.exp(1j * (image_translations @ self.k_cartesian[k_index]))[None, :]
+                if include_shell_pieces:
+                    piece_large = np.zeros(
+                        (len(samples), len(indices), basis_size), dtype=np.complex128
+                    )
+                    piece_small = np.zeros(
+                        (len(samples), len(indices), 4, basis_size), dtype=np.complex128
+                    )
+                nodes = np.arange(len(samples))[:, None]
+                for l, local_channels in channel_groups:
+                    radial = self.radial_samples[(site, l)]
                     clipped = np.clip(radii, radial.mesh_radii[0], radial.mesh_radii[-1])
+                    boundary = radial.boundary_values[:, None]
                     difference_rows = radial.shell_interpolant(clipped)
-                    large_rows = radial.large_interpolant(clipped)
                     small_rows = radial.small_interpolant(clipped)
-                    tangential_rows = radial.tangential_interpolant(clipped)
-                    for node in range(len(samples)):
-                        boundary = radial.boundary_values[node]
+                    tangential_phase = (
+                        phase * radial.tangential_interpolant(clipped) / boundary
+                    )[:, :, None]
+                    if include_shell_pieces:
+                        large_rows = radial.large_interpolant(clipped)
+                    for local in local_channels:
+                        column = site * len(self.channels) + local
                         angular_phase = phase * angular[:, local]
                         np.add.at(
                             large_nodes,
-                            (node, indices, column),
-                            angular_phase * difference_rows[node] / boundary,
+                            (nodes, indices, column),
+                            angular_phase * difference_rows / boundary,
                         )
-                        piece_large[node, :, column] = angular_phase * large_rows[node] / boundary
-                        radial_small = angular_phase * small_rows[node] / boundary
-                        tangential = (phase * tangential_rows[node] / boundary)[:, None] * (
-                            angular_gradients[:, :, local]
-                        )
-                        np.add.at(small_nodes, (node, indices, 0, column), radial_small)
-                        np.add.at(small_nodes, (node, indices, slice(1, None), column), tangential)
-                        piece_small[node, :, 0, column] = radial_small
-                        piece_small[node, :, 1:, column] = tangential
-                shell_nodes.append((site, indices, radii, piece_large, piece_small))
-        lagrange = self.results[k_index].lagrange_matrices
+                        radial_small = angular_phase * small_rows / boundary
+                        tangential = tangential_phase * angular_gradients[:, :, local]
+                        small_column = small_nodes[..., column]
+                        np.add.at(small_column, (nodes, indices, 0), radial_small)
+                        np.add.at(small_column, (nodes, indices, slice(1, None)), tangential)
+                        if include_shell_pieces:
+                            piece_large[:, :, column] = angular_phase * large_rows / boundary
+                            piece_small[:, :, 0, column] = radial_small
+                            piece_small[:, :, 1:, column] = tangential
+                if include_shell_pieces:
+                    pieces.append((
+                        site,
+                        indices,
+                        radii,
+                        interpolate_nmto_basis(piece_large, lagrange),
+                        contract("epca,eab->pcb", piece_small, lagrange),
+                    ))
         large = interpolate_nmto_basis(large_nodes, lagrange)
         small = contract("epca,eab->pcb", small_nodes, lagrange)
-        pieces = tuple(
-            (
-                site,
-                indices,
-                radii,
-                interpolate_nmto_basis(piece_large, lagrange),
-                contract("epca,eab->pcb", piece_small, lagrange),
-            )
-            for site, indices, radii, piece_large, piece_small in shell_nodes
-        )
-        return large, small, pieces
+        return large, small, tuple(pieces)

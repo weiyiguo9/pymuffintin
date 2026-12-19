@@ -37,16 +37,26 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
 
     contexts = []
 
-    def solve_iteration(scf_input, built_potential, built_core, *, parallel, timing):
+    run_data = []
+
+    def solve_iteration(
+        scf_input, built_potential, built_core, *,
+        geometries, k_weights, symmetry_tables, parallel, timing,
+    ):
         contexts.append(parallel)
+        run_data.append((id(geometries[0]), id(symmetry_tables)))
         if parallel is not None:
-            # This stub allocates only transient windows. Reusing communicators
-            # must not keep the previous iteration's buffers alive.
-            assert not parallel._windows
+            # The geometry survives mixing, but the transient buffer must not.
+            run_data[-1] += (tuple(parallel._windows),)
+            assert any(
+                np.shares_memory(geometries[0].form_factors, array)
+                for array, _ in parallel._windows.values()
+            )
             parallel.shared_array((1,), np.float64)
         return _NmtoIteration(
             bands, occupations, output_density if root else None, 1.0,
-            represented_electrons=occupations.electron_count if root else None,
+            represented_electrons=1.75 if root else None,
+            correction_antihermitian_norms=np.array([0.125]),
         )
 
     monkeypatch.setattr("pymuffintin.mto.scf._solve_nmto_iteration", solve_iteration)
@@ -147,6 +157,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
 
     assert len(contexts) == 2
     assert contexts[0] is contexts[1]
+    assert run_data[0] == run_data[1]
     if use_mpi:
         assert not contexts[0]._windows
     if not root:
@@ -167,6 +178,9 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
     np.testing.assert_allclose(result.energy_history, [-1.1, -1.0])
     assert calls == [None, -1.1]
     np.testing.assert_allclose(result.valence_normalization_history, [1.0, 1.0])
+    np.testing.assert_array_equal(result.represented_valence_history, [1.75, 1.75])
+    np.testing.assert_array_equal(result.projection_charge_error_history, [-0.25, -0.25])
+    np.testing.assert_array_equal(result.correction_antihermitian_norm_history, [[0.125], [0.125]])
     assert result.reference_constant_history.shape == (2,)
     assert result.reference_rms_history.shape == (2,)
     assert result.k_sampling is None

@@ -4,31 +4,26 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, field
-from itertools import product
 from types import ModuleType
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import CubicSpline
 
-from ..symmetry import SymmetryDataset
 from ..tensor import contract
-from .electrons import NmtoBands, NmtoOccupations, interpolate_nmto_basis, nmto_density_matrices
-from .nmto import NmtoResult
-from .usw import (
-    RealHarmonic,
-    complex_spherical_harmonics,
-    evaluate_folded_usw,
-    real_spherical_harmonics,
-)
+from .usw import RealHarmonic, complex_spherical_harmonics
 
 if TYPE_CHECKING:
+    from ..symmetry import SymmetryDataset
+    from .electrons import NumericArray
     from .parallel import NmtoParallel
+    from .periodic_density import PeriodicNmtoBasisEvaluator
 
 
 FloatArray = NDArray[np.float64]
 ComplexArray = NDArray[np.complex128]
+IntArray = NDArray[np.int64]
 
 
 @dataclass(frozen=True)
@@ -98,194 +93,134 @@ class ScalarRadialSamples:
 
 
 @dataclass(frozen=True)
-class NmtoBasisEvaluator:
-    """Evaluate occupied NMTO density in the primitive periodic cell."""
+class DensitySymmetryTables:
+    """Fixed Fourier and angular projection data for one SCF run.
 
-    direct_lattice: FloatArray
-    site_fractional: FloatArray
-    muffin_tin_radii: FloatArray
+    Each operation stores target-to-source indices, paired with either the
+    Fourier phases or the spherical harmonics of the rotated directions.
+    """
+
+    g_vectors: IntArray
+    opposite_indices: IntArray
+    zero_index: int
+    fourier_operations: tuple[tuple[IntArray, ComplexArray], ...]
+    site_cartesian: FloatArray
     channels: tuple[RealHarmonic, ...]
-    energies: FloatArray
-    interstitial_energies: FloatArray
-    k_cartesian: FloatArray
-    k_weights: FloatArray
-    results: tuple[NmtoResult, ...]
-    bands: NmtoBands
-    occupations: NmtoOccupations
-    translations: FloatArray
-    centers: FloatArray
-    folded_coefficients: ComplexArray
-    radial_samples: Mapping[tuple[int, int], ScalarRadialSamples]
-    symmetry: SymmetryDataset | None
-    symmetry_operation_indices: NDArray[np.int64] | None = None
-    basis_corrections: ComplexArray | None = None
+    directions: FloatArray
+    weights: FloatArray
+    conjugate_harmonics: ComplexArray
+    muffin_tin_operations: tuple[tuple[IntArray, ComplexArray], ...]
 
-    def __post_init__(self) -> None:
-        site_count = len(self.site_fractional)
-        primitive_size = site_count * len(self.channels)
-        if len(self.results) != len(self.k_cartesian):
-            raise ValueError("one NMTO result is required per k point")
-        expected = (
-            len(self.k_cartesian),
-            len(self.energies),
-            len(self.centers) * len(self.channels),
-            primitive_size,
+
+def build_density_symmetry_tables(
+    g_vectors: IntArray,
+    density_l_max: int,
+    site_fractional: FloatArray,
+    direct_lattice: FloatArray,
+    symmetry: SymmetryDataset | None,
+    symmetry_operation_indices: IntArray | None,
+) -> DensitySymmetryTables:
+    """Build the density projection tables for the active symmetry operations."""
+
+    vectors = np.asarray(g_vectors, dtype=np.int64)
+    by_vector = {tuple(vector): index for index, vector in enumerate(vectors)}
+    channels = tuple(
+        RealHarmonic(l, m)
+        for l in range(density_l_max + 1)
+        for m in range(-l, l + 1)
+    )
+    theta_nodes, theta_weights = np.polynomial.legendre.leggauss(density_l_max + 2)
+    phi_count = 2 * density_l_max + 3
+    phi = 2.0 * np.pi * np.arange(phi_count) / phi_count
+    directions = np.asarray(
+        [
+            [np.sqrt(1.0 - z * z) * np.cos(angle), np.sqrt(1.0 - z * z) * np.sin(angle), z]
+            for z in theta_nodes
+            for angle in phi
+        ]
+    )
+    weights = np.repeat(theta_weights, phi_count) * (2.0 * np.pi / phi_count)
+
+    fourier_operations = []
+    muffin_tin_operations = []
+    if symmetry is not None:
+        operations = (
+            np.arange(len(symmetry.rotations), dtype=np.int64)
+            if symmetry_operation_indices is None
+            else np.unique(symmetry_operation_indices)
         )
-        if self.folded_coefficients.shape != expected:
-            raise ValueError(f"folded_coefficients must have shape {expected}")
-        if self.k_weights.shape != (len(self.k_cartesian),):
-            raise ValueError("k_weights must contain one value per k point")
-        if self.basis_corrections is not None and self.basis_corrections.shape != (
-            len(self.k_cartesian), primitive_size, primitive_size
-        ):
-            raise ValueError("basis_corrections must contain one square matrix per k point")
-
-    def density(self, points: FloatArray) -> FloatArray:
-        """Evaluate the symmetry-projected scalar valence density."""
-
-        sample_points = np.asarray(points, dtype=np.float64)
-        if self.symmetry is None:
-            return self._raw_density(sample_points)
-        inverse_direct = np.linalg.inv(self.direct_lattice)
-        fractional = np.mod(sample_points @ inverse_direct, 1.0)
-        result = np.zeros(len(sample_points), dtype=np.float64)
-        operations = self._symmetry_operations()
+        inverse_direct = np.linalg.inv(direct_lattice)
         for operation in operations:
-            rotation = self.symmetry.rotations[operation]
-            translation = self.symmetry.translations[operation]
-            inverse = np.linalg.inv(rotation)
-            transformed = (
-                np.mod((fractional - translation) @ inverse.T, 1.0) @ self.direct_lattice
+            rotation = symmetry.rotations[operation]
+            translation = symmetry.translations[operation]
+            source_indices = np.asarray(
+                [by_vector[tuple(rotation.T @ vector)] for vector in vectors], dtype=np.int64
             )
-            result += self._raw_density(transformed)
-        return result / len(operations)
+            phases = np.asarray(
+                [np.exp(-2j * np.pi * (vector @ translation)) for vector in vectors]
+            )
+            fourier_operations.append((source_indices, phases))
 
-    def _symmetry_operations(self) -> NDArray[np.int64]:
-        if self.symmetry is None:
-            return np.empty(0, dtype=np.int64)
-        if self.symmetry_operation_indices is None:
-            return np.arange(len(self.symmetry.rotations), dtype=np.int64)
-        return np.unique(self.symmetry_operation_indices)
+            images = np.mod(site_fractional @ rotation.T + translation, 1.0)
+            mapping = []
+            for image in images:
+                delta = site_fractional - image
+                delta -= np.rint(delta)
+                mapping.append(np.argmin(np.linalg.norm(delta @ direct_lattice, axis=1)))
+            target_indices = np.asarray(mapping, dtype=np.int64)
+            source_sites = np.asarray(
+                [np.flatnonzero(target_indices == target)[0] for target in range(len(images))],
+                dtype=np.int64,
+            )
+            cartesian_rotation = inverse_direct @ rotation.T @ direct_lattice
+            source_directions = directions @ np.linalg.inv(cartesian_rotation)
+            source_harmonics = complex_spherical_harmonics(source_directions, channels)
+            muffin_tin_operations.append((source_sites, source_harmonics.T))
 
-    def _raw_density(self, points: FloatArray) -> FloatArray:
-        density_matrices = nmto_density_matrices(self.bands, self.occupations)
-        density = np.zeros(len(points), dtype=np.float64)
-        for k_index, weight in enumerate(self.k_weights):
-            large, small = self._basis_values(points, k_index)
-            values = contract(
-                "pa,ab,pb->p",
-                large,
-                density_matrices[k_index],
-                large.conj(),
-            ) + contract(
-                "pa,ab,pb->p",
-                small,
-                density_matrices[k_index],
-                small.conj(),
-            )
-            density += weight * np.real_if_close(values).real
-        return density
+    return DensitySymmetryTables(
+        g_vectors=vectors,
+        opposite_indices=np.asarray(
+            [by_vector[tuple(-vector)] for vector in vectors], dtype=np.int64
+        ),
+        zero_index=by_vector[(0, 0, 0)],
+        fourier_operations=tuple(fourier_operations),
+        site_cartesian=site_fractional @ direct_lattice,
+        channels=channels,
+        directions=directions,
+        weights=weights,
+        conjugate_harmonics=complex_spherical_harmonics(directions, channels).conj(),
+        muffin_tin_operations=tuple(muffin_tin_operations),
+    )
 
-    def _basis_values(
-        self, points: FloatArray, k_index: int
-    ) -> tuple[ComplexArray, ComplexArray]:
-        displacements, sphere_sites = self._nearest_sites(points)
-        primitive_size = len(self.site_fractional) * len(self.channels)
-        large = np.zeros((len(points), primitive_size), dtype=np.complex128)
-        small = np.zeros_like(large)
-        interstitial = sphere_sites < 0
-        if np.any(interstitial):
-            node_values = np.stack(
-                tuple(
-                    evaluate_folded_usw(
-                        float(energy),
-                        points[interstitial],
-                        self.centers,
-                        self.channels,
-                        self.folded_coefficients[k_index, energy_index],
-                    )
-                    for energy_index, energy in enumerate(self.interstitial_energies)
-                )
-            )
-            large[interstitial] = interpolate_nmto_basis(
-                node_values, self.results[k_index].lagrange_matrices
-            )
-        for site in range(len(self.site_fractional)):
-            selected = sphere_sites == site
-            if not np.any(selected):
-                continue
-            radii = np.linalg.norm(displacements[selected], axis=1)
-            angular = real_spherical_harmonics(displacements[selected], self.channels)
-            large_nodes = np.zeros(
-                (len(self.energies), np.count_nonzero(selected), primitive_size),
-                dtype=np.complex128,
-            )
-            small_nodes = np.zeros_like(large_nodes)
-            for local, channel in enumerate(self.channels):
-                radial = self.radial_samples[(site, channel.l)]
-                column = site * len(self.channels) + local
-                for energy_index in range(len(self.energies)):
-                    scale = angular[:, local] / radial.boundary_values[energy_index]
-                    large_nodes[energy_index, :, column] = scale * np.interp(
-                        radii,
-                        radial.mesh_radii,
-                        radial.large[energy_index],
-                    )
-                    small_nodes[energy_index, :, column] = scale * np.interp(
-                        radii,
-                        radial.mesh_radii,
-                        radial.small[energy_index],
-                    )
-            large[selected] = interpolate_nmto_basis(
-                large_nodes, self.results[k_index].lagrange_matrices
-            )
-            small[selected] = interpolate_nmto_basis(
-                small_nodes, self.results[k_index].lagrange_matrices
-            )
-        if self.basis_corrections is not None:
-            correction = self.basis_corrections[k_index]
-            large = large @ correction
-            small = small @ correction
-        return large, small
 
-    def _nearest_sites(self, points: FloatArray) -> tuple[FloatArray, NDArray[np.int64]]:
-        fractional = np.mod(points @ np.linalg.inv(self.direct_lattice), 1.0)
-        translations = np.asarray(tuple(product((-1.0, 0.0, 1.0), repeat=3)))
-        best_distance = np.full(len(points), np.inf)
-        best_displacement = np.zeros_like(points)
-        best_site = np.full(len(points), -1, dtype=np.int64)
-        for site, position in enumerate(self.site_fractional):
-            candidates = (
-                fractional[:, None, :] - position[None, None, :] - translations[None, :, :]
-            ) @ self.direct_lattice
-            distances = np.linalg.norm(candidates, axis=2)
-            images = np.argmin(distances, axis=1)
-            rows = np.arange(len(points))
-            site_distances = distances[rows, images]
-            replace = site_distances < best_distance
-            best_distance[replace] = site_distances[replace]
-            best_displacement[replace] = candidates[rows[replace], images[replace]]
-            best_site[replace] = site
-        best_site[best_distance > self.muffin_tin_radii[best_site]] = -1
-        return best_displacement, best_site
+def uniform_grid(g_vectors: IntArray) -> tuple[IntArray, FloatArray]:
+    """Return the half-shifted uniform grid for the given Fourier vectors."""
+
+    counts = 2 * np.max(np.abs(g_vectors), axis=0) + 3
+    axes = [(np.arange(count) + 0.5) / count for count in counts]
+    fractional = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape((-1, 3))
+    return counts, fractional
 
 
 def assemble_nmto_regional_density(
     native: ModuleType,
     structure: object,
     field_layout: object,
-    g_vectors: NDArray[np.int64],
-    density_l_max: int,
-    evaluator: NmtoBasisEvaluator,
+    evaluator: PeriodicNmtoBasisEvaluator,
+    density_matrices: NumericArray,
     parallel: NmtoParallel | None = None,
+    *,
+    symmetry_tables: DensitySymmetryTables,
 ) -> object:
     """Project occupied NMTO states into the native regional density layout."""
 
-    interstitial = _fit_periodic_density(g_vectors, evaluator, parallel)
-    labels, offsets, muffin_tins = _project_muffin_tin_density(
-        density_l_max, evaluator, parallel
+    interstitial = _fit_periodic_density(
+        evaluator, density_matrices, symmetry_tables, parallel
     )
-    interstitial_components = np.zeros((4, len(g_vectors)), dtype=np.complex128)
+    labels, offsets, muffin_tins = _project_muffin_tin_density(
+        evaluator, density_matrices, symmetry_tables, parallel
+    )
+    interstitial_components = np.zeros((4, len(interstitial)), dtype=np.complex128)
     interstitial_components[0] = interstitial
     mt_components = np.zeros((4, len(muffin_tins)), dtype=np.complex128)
     mt_components[0] = muffin_tins
@@ -304,40 +239,31 @@ def assemble_nmto_regional_density(
 
 
 def _fit_periodic_density(
-    g_vectors: NDArray[np.int64],
-    evaluator: NmtoBasisEvaluator,
-    parallel: NmtoParallel | None = None,
+    evaluator: PeriodicNmtoBasisEvaluator,
+    density_matrices: NumericArray,
+    tables: DensitySymmetryTables,
+    parallel: NmtoParallel | None,
 ) -> ComplexArray:
     """Fit the smooth periodic extension used by native interstitial sampling."""
 
-    vectors = np.asarray(g_vectors, dtype=np.int64)
-    counts = 2 * np.max(np.abs(vectors), axis=0) + 3
-    axes = [(np.arange(count) + 0.5) / count for count in counts]
-    fractional = np.stack(np.meshgrid(*axes, indexing="ij"), axis=-1).reshape((-1, 3))
+    vectors = tables.g_vectors
+    counts, fractional = uniform_grid(vectors)
     points = fractional @ evaluator.direct_lattice
-    density = _evaluate_density_samples(points, evaluator, parallel)
+    density = _evaluate_density_samples(points, evaluator, density_matrices, parallel)
 
     def fit() -> ComplexArray:
         spectrum = np.fft.fftn(density.reshape(tuple(counts))) / len(density)
         coefficients = spectrum[tuple((vectors % counts).T)] * np.exp(
             -1j * np.pi * np.sum(vectors / counts, axis=1)
         )
-        by_vector = {tuple(vector): index for index, vector in enumerate(vectors)}
-        for vector, index in by_vector.items():
-            opposite = by_vector[tuple(-np.asarray(vector))]
-            average = 0.5 * (coefficients[index] + coefficients[opposite].conj())
-            coefficients[index] = average
-            coefficients[opposite] = average.conj()
-        zero = by_vector[(0, 0, 0)]
-        coefficients[zero] = coefficients[zero].real
-        if evaluator.symmetry is not None:
-            coefficients = _symmetrize_fourier(
-                vectors,
-                coefficients,
-                evaluator.symmetry,
-                evaluator._symmetry_operations(),
-            )
-        return coefficients
+        coefficients = _hermitian_fourier(coefficients, tables)
+        if not tables.fourier_operations:
+            return coefficients
+        result = np.zeros_like(coefficients)
+        for source, phases in tables.fourier_operations:
+            result += phases * coefficients[source]
+        result /= len(tables.fourier_operations)
+        return _hermitian_fourier(result, tables)
 
     if parallel is None:
         return fit()
@@ -349,62 +275,43 @@ def _fit_periodic_density(
 
 
 def _project_muffin_tin_density(
-    density_l_max: int,
-    evaluator: NmtoBasisEvaluator,
-    parallel: NmtoParallel | None = None,
-) -> tuple[NDArray[np.int64], NDArray[np.int64], ComplexArray]:
-    density_channels = tuple(
-        RealHarmonic(l, m)
-        for l in range(density_l_max + 1)
-        for m in range(-l, l + 1)
+    evaluator: PeriodicNmtoBasisEvaluator,
+    density_matrices: NumericArray,
+    tables: DensitySymmetryTables,
+    parallel: NmtoParallel | None,
+) -> tuple[IntArray, IntArray, ComplexArray]:
+    directions = tables.directions
+    meshes = tuple(
+        evaluator.radial_samples[(site, 0)].regional_radii
+        for site in range(len(tables.site_cartesian))
     )
-    theta_nodes, theta_weights = np.polynomial.legendre.leggauss(density_l_max + 2)
-    phi_count = 2 * density_l_max + 3
-    phi = 2.0 * np.pi * np.arange(phi_count) / phi_count
-    directions = np.asarray(
-        [
-            [np.sqrt(1.0 - z * z) * np.cos(angle), np.sqrt(1.0 - z * z) * np.sin(angle), z]
-            for z in theta_nodes
-            for angle in phi
-        ]
-    )
-    weights = np.repeat(theta_weights, phi_count) * (2.0 * np.pi / phi_count)
-    harmonics = complex_spherical_harmonics(directions, density_channels)
-    labels = []
-    offsets = [0]
     site_points = []
-    site_cartesian = evaluator.site_fractional @ evaluator.direct_lattice
-    for site, center in enumerate(site_cartesian):
-        mesh = evaluator.radial_samples[(site, 0)].regional_radii
+    for mesh, center in zip(meshes, tables.site_cartesian, strict=True):
         points = (
             center[None, None, :] + mesh[:, None, None] * directions[None, :, :]
         ).reshape((-1, 3))
         site_points.append(points)
     all_points = np.concatenate(site_points)
-    all_density = _evaluate_density_samples(all_points, evaluator, parallel)
+    all_density = _evaluate_density_samples(
+        all_points, evaluator, density_matrices, parallel
+    )
     site_samples = []
     start = 0
-    for site in range(len(site_cartesian)):
-        mesh = evaluator.radial_samples[(site, 0)].regional_radii
+    for mesh in meshes:
         stop = start + len(mesh) * len(directions)
         density = all_density[start:stop].reshape((len(mesh), len(directions)))
         coefficients = contract(
-            "ra,a,aL->rL", density, weights, harmonics.conj()
+            "ra,a,aL->rL", density, tables.weights, tables.conjugate_harmonics
         )
         site_samples.append(coefficients)
         start = stop
-    if evaluator.symmetry is not None:
-        site_samples = _symmetrize_muffin_tins(
-            site_samples,
-            density_channels,
-            directions,
-            weights,
-            harmonics,
-            evaluator,
-        )
+    if tables.muffin_tin_operations:
+        site_samples = _symmetrize_muffin_tins(site_samples, meshes, tables)
+    labels = []
+    offsets = [0]
     samples = []
     for site, coefficients in enumerate(site_samples):
-        for channel, values in zip(density_channels, coefficients.T, strict=True):
+        for channel, values in zip(tables.channels, coefficients.T, strict=True):
             labels.append((site, channel.l, channel.m))
             samples.extend(values)
             offsets.append(len(samples))
@@ -417,81 +324,41 @@ def _project_muffin_tin_density(
 
 def _evaluate_density_samples(
     points: FloatArray,
-    evaluator: NmtoBasisEvaluator,
+    evaluator: PeriodicNmtoBasisEvaluator,
+    density_matrices: NumericArray,
     parallel: NmtoParallel | None,
 ) -> FloatArray:
     if parallel is None:
-        return evaluator._raw_density(points)
+        return evaluator.raw_density(points, density_matrices)
     density = parallel.shared_array((len(points),), np.float64)
     owned = parallel.point_slice(len(points))
     with parallel.local_stage():
         if owned.start < owned.stop:
-            density[owned] = evaluator._raw_density(points[owned])
+            density[owned] = evaluator.raw_density(points[owned], density_matrices)
     parallel.publish_rows(density)
     return density
 
 
-def _symmetrize_fourier(
-    vectors: NDArray[np.int64],
+def _hermitian_fourier(
     coefficients: ComplexArray,
-    symmetry: SymmetryDataset,
-    operation_indices: NDArray[np.int64],
+    tables: DensitySymmetryTables,
 ) -> ComplexArray:
-    by_vector = {tuple(vector): index for index, vector in enumerate(vectors)}
-    result = np.zeros_like(coefficients)
-    for operation in operation_indices:
-        rotation = symmetry.rotations[operation]
-        translation = symmetry.translations[operation]
-        for target, vector in enumerate(vectors):
-            source_vector = tuple(rotation.T @ vector)
-            source = by_vector[source_vector]
-            phase = np.exp(-2j * np.pi * (vector @ translation))
-            result[target] += phase * coefficients[source]
-    result /= len(operation_indices)
-    for vector, index in by_vector.items():
-        opposite = by_vector[tuple(-np.asarray(vector))]
-        average = 0.5 * (result[index] + result[opposite].conj())
-        result[index] = average
-        result[opposite] = average.conj()
-    result[by_vector[(0, 0, 0)]] = result[by_vector[(0, 0, 0)]].real
+    result = 0.5 * (coefficients + coefficients[tables.opposite_indices].conj())
+    result[tables.zero_index] = result[tables.zero_index].real
     return result
 
 
 def _symmetrize_muffin_tins(
     coefficients: list[ComplexArray],
-    channels: tuple[RealHarmonic, ...],
-    directions: FloatArray,
-    weights: FloatArray,
-    harmonics: ComplexArray,
-    evaluator: NmtoBasisEvaluator,
+    meshes: tuple[FloatArray, ...],
+    tables: DensitySymmetryTables,
 ) -> list[ComplexArray]:
-    site_count = len(evaluator.site_fractional)
-    operation_maps = []
-    cartesian_rotations = []
-    inverse_direct = np.linalg.inv(evaluator.direct_lattice)
-    for operation in evaluator._symmetry_operations():
-        rotation = evaluator.symmetry.rotations[operation]
-        translation = evaluator.symmetry.translations[operation]
-        images = np.mod(
-            evaluator.site_fractional @ rotation.T + translation, 1.0
-        )
-        mapping = []
-        for image in images:
-            delta = evaluator.site_fractional - image
-            delta -= np.rint(delta)
-            mapping.append(int(np.argmin(np.linalg.norm(delta @ evaluator.direct_lattice, axis=1))))
-        operation_maps.append(np.asarray(mapping, dtype=np.int64))
-        cartesian_rotations.append(inverse_direct @ rotation.T @ evaluator.direct_lattice)
-
     result = []
-    for target in range(site_count):
-        target_mesh = evaluator.radial_samples[(target, 0)].regional_radii
-        averaged = np.zeros((len(target_mesh), len(directions)), dtype=np.complex128)
-        for mapping, cartesian_rotation in zip(
-            operation_maps, cartesian_rotations, strict=True
-        ):
-            source = int(np.flatnonzero(mapping == target)[0])
-            source_mesh = evaluator.radial_samples[(source, 0)].regional_radii
+    for target, target_mesh in enumerate(meshes):
+        averaged = np.zeros((len(target_mesh), len(tables.directions)), dtype=np.complex128)
+        for source_sites, source_harmonics_t in tables.muffin_tin_operations:
+            source = source_sites[target]
+            source_mesh = meshes[source]
             source_coefficients = coefficients[source]
             if not np.array_equal(source_mesh, target_mesh):
                 source_coefficients = np.stack(
@@ -502,13 +369,11 @@ def _symmetrize_muffin_tins(
                     ),
                     axis=1,
                 )
-            source_directions = directions @ np.linalg.inv(cartesian_rotation)
-            source_harmonics = complex_spherical_harmonics(
-                source_directions, channels
-            )
-            averaged += source_coefficients @ source_harmonics.T
-        averaged /= len(operation_maps)
+            averaged += source_coefficients @ source_harmonics_t
+        averaged /= len(tables.muffin_tin_operations)
         result.append(
-            contract("ra,a,aL->rL", averaged, weights, harmonics.conj())
+            contract(
+                "ra,a,aL->rL", averaged, tables.weights, tables.conjugate_harmonics
+            )
         )
     return result

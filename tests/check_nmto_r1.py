@@ -52,14 +52,12 @@ def replay(problem, comm, *, check_radials):
         history["S_ref"].append(np.stack([item.overlap for item in evaluator.results]))
         raw = assemble(evaluator, *args, **kwargs)
         adjoint = raw.conj().swapaxes(1, 2)
-        history["antihermitian"].append(np.linalg.norm(raw - adjoint, axis=(1, 2)))
         history["delta_H"].append(0.5 * (raw + adjoint))
         return raw
 
     def solve_iteration(*args, **kwargs):
         step = solve(*args, **kwargs)
         history["eigenvalues"].append(step.bands.energies.copy())
-        history["N_rep"].append(step.represented_electrons)
         print("record only: N_occ", step.occupations.electron_count,
               "N_total", step.output_density.electron_count())
         return step
@@ -72,6 +70,8 @@ def replay(problem, comm, *, check_radials):
         result = scf.run_nmto_scf(problem, comm=comm)
     arrays = {name: np.stack(rows) for name, rows in history.items()}
     arrays["E_tot"] = result.energy_history
+    arrays["N_rep"] = result.represented_valence_history
+    arrays["antihermitian"] = result.correction_antihermitian_norm_history
     arrays["density_rms"] = result.convergence_history[:, 0]
     return arrays | first
 

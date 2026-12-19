@@ -14,17 +14,22 @@ from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence, Typ
 import numpy as np
 from ..contracts import FloatArray, IntArray
 from ..symmetry import IrreducibleKMesh, SymmetryDataset, detect, reduce_regular_kmesh
-from .density import assemble_nmto_regional_density
+from .density import (
+    DensitySymmetryTables,
+    assemble_nmto_regional_density,
+    build_density_symmetry_tables,
+)
 from .electrons import (
     NmtoBands,
     NmtoOccupations,
     fermi_dirac_occupations,
+    nmto_density_matrices,
     solve_nmto_bands,
 )
 from .kink import BoundaryJets, build_kink_mesh
 from .nmto import LowdinResult, NmtoResult, build_nmto
 from .parallel import NmtoParallel, PhaseTiming, timed_phase
-from .periodic import PeriodicUswGeometry, PeriodicUswSample
+from .periodic import PeriodicUswArrays, PeriodicUswGeometry, PeriodicUswSample
 from .periodic_density import PeriodicNmtoBasisEvaluator
 from .full_potential import raw_full_potential_corrections
 from .omt import nearest_neighbor_distance, overlap_fractions
@@ -597,6 +602,9 @@ class NmtoScfResult:
     energy_history: FloatArray
     convergence_history: FloatArray
     valence_normalization_history: FloatArray
+    represented_valence_history: FloatArray
+    projection_charge_error_history: FloatArray
+    correction_antihermitian_norm_history: FloatArray
     reference_constant_history: FloatArray
     reference_rms_history: FloatArray
     k_sampling: IrreducibleKMesh | None
@@ -615,6 +623,7 @@ class _NmtoIteration:
     output_density: object | None
     valence_normalization: float
     represented_electrons: float | None
+    correction_antihermitian_norms: FloatArray
     reference_constant: float = np.nan
     reference_rms: float = np.nan
 
@@ -644,6 +653,9 @@ def run_nmto_scf(
     energy_history = []
     convergence_history = []
     valence_normalization_history = []
+    represented_history = []
+    projection_history = []
+    antihermitian_history = []
     reference_constant_history = []
     reference_rms_history = []
     with nullcontext() if comm is None else NmtoParallel(comm) as parallel:
@@ -657,113 +669,124 @@ def run_nmto_scf(
                         settings.mixing, settings.mixing_history
                     )
                 )
+        geometries, k_weights, symmetry_tables = _prepare_periodic_basis(scf_input, parallel)
         for iteration in range(1, settings.max_iterations + 1):
-            timing = None if timing_callback is None else partial(timing_callback, iteration)
-            potential = build_nmto_potential(
-                native,
-                density if root else None,
-                settings.xc,
-                angular_order=settings.xc_angular_order,
-                parallel=parallel,
-                timing=timing,
-            )
-            core = solve_nmto_core(
-                native,
-                scf_input.core_station,
-                potential,
-                parallel=parallel,
-                timing=timing,
-            )
-            with timed_phase("nmto", timing, parallel):
-                current = _solve_nmto_iteration(
-                    scf_input, potential, core, parallel=parallel, timing=timing
+            with nullcontext() if parallel is None else parallel.iteration_windows():
+                timing = None if timing_callback is None else partial(timing_callback, iteration)
+                potential = build_nmto_potential(
+                    native,
+                    density if root else None,
+                    settings.xc,
+                    angular_order=settings.xc_angular_order,
+                    parallel=parallel,
+                    timing=timing,
                 )
-            valence_normalization_history.append(current.valence_normalization)
-            reference_constant_history.append(current.reference_constant)
-            reference_rms_history.append(current.reference_rms)
-            with timed_phase("energy", timing, parallel):
-                iteration_state = None
-                stage = nullcontext() if parallel is None else parallel.local_stage()
-                with stage:
-                    if root:
-                        energy = native.evaluate_total_energy(
-                            potential,
-                            current.output_density,
-                            current.occupations.band_energy,
-                            core.core_eigenvalue_sum,
-                            current.occupations.minus_temperature_entropy,
-                            previous_total,
-                        )
-                        total = float(energy.total)
-                        density_rms = float(energy.density_rms)
-                        energy_change = (
-                            None
-                            if energy.energy_change is None
-                            else float(energy.energy_change)
-                        )
-                        change = np.inf if energy_change is None else abs(energy_change)
-                        converged = (
-                            density_rms <= settings.density_tolerance
-                            and energy_change is not None
-                            and change <= settings.energy_tolerance
-                        )
-                        iteration_state = (
-                            total,
-                            density_rms,
-                            energy_change,
-                            change,
-                            converged,
-                        )
-                if parallel is not None:
-                    iteration_state = parallel.comm.bcast(iteration_state, root=0)
-            total, density_rms, energy_change, change, converged = iteration_state
-            energy_history.append(total)
-            convergence_history.append((density_rms, change))
-            if converged:
-                restart_checkpoint = None
-                if scf_input.checkpoint is not None:
+                core = solve_nmto_core(
+                    native,
+                    scf_input.core_station,
+                    potential,
+                    parallel=parallel,
+                    timing=timing,
+                )
+                with timed_phase("nmto", timing, parallel):
+                    current = _solve_nmto_iteration(
+                        scf_input, potential, core,
+                        geometries=geometries, k_weights=k_weights,
+                        symmetry_tables=symmetry_tables, parallel=parallel, timing=timing,
+                    )
+                valence_normalization_history.append(current.valence_normalization)
+                reference_constant_history.append(current.reference_constant)
+                reference_rms_history.append(current.reference_rms)
+                if root:
+                    represented_history.append(current.represented_electrons)
+                    projection_history.append(
+                        current.represented_electrons - current.occupations.electron_count
+                    )
+                    antihermitian_history.append(current.correction_antihermitian_norms)
+                with timed_phase("energy", timing, parallel):
+                    iteration_state = None
                     stage = nullcontext() if parallel is None else parallel.local_stage()
                     with stage:
                         if root:
-                            checkpoint_physics = native.CheckpointPhysics(scf_input.checkpoint)
-                            restart_checkpoint = checkpoint_physics.restart_checkpoint(
-                                density,
+                            energy = native.evaluate_total_energy(
                                 potential,
-                                _checkpoint_annotations(
-                                    scf_input,
-                                    iteration,
-                                    total,
-                                    reference_constant=current.reference_constant,
-                                    reference_rms=current.reference_rms,
-                                ),
+                                current.output_density,
+                                current.occupations.band_energy,
+                                core.core_eigenvalue_sum,
+                                current.occupations.minus_temperature_entropy,
+                                previous_total,
                             )
-                if not root:
-                    return None
-                return NmtoScfResult(
-                    iterations=iteration,
-                    total_energy=total,
-                    chemical_potential=current.occupations.chemical_potential,
-                    density=density,
-                    potential=potential,
-                    bands=current.bands,
-                    occupations=current.occupations,
-                    energy_history=np.asarray(energy_history),
-                    convergence_history=np.asarray(convergence_history),
-                    valence_normalization_history=np.asarray(
-                        valence_normalization_history
-                    ),
-                    reference_constant_history=np.asarray(reference_constant_history),
-                    reference_rms_history=np.asarray(reference_rms_history),
-                    k_sampling=scf_input.k_mesh_reduction,
-                    _restart_checkpoint=restart_checkpoint,
-                )
-            with timed_phase("mix", timing, parallel):
-                with nullcontext() if parallel is None else parallel.local_stage():
-                    if root:
-                        density = mixer.step(density, current.output_density).density()
-            if parallel is not None:
-                parallel.release_windows()
-            previous_total = total
+                            total = float(energy.total)
+                            density_rms = float(energy.density_rms)
+                            energy_change = (
+                                None
+                                if energy.energy_change is None
+                                else float(energy.energy_change)
+                            )
+                            change = np.inf if energy_change is None else abs(energy_change)
+                            converged = (
+                                density_rms <= settings.density_tolerance
+                                and energy_change is not None
+                                and change <= settings.energy_tolerance
+                            )
+                            iteration_state = (
+                                total,
+                                density_rms,
+                                energy_change,
+                                change,
+                                converged,
+                            )
+                    if parallel is not None:
+                        iteration_state = parallel.comm.bcast(iteration_state, root=0)
+                total, density_rms, energy_change, change, converged = iteration_state
+                energy_history.append(total)
+                convergence_history.append((density_rms, change))
+                if converged:
+                    restart_checkpoint = None
+                    if scf_input.checkpoint is not None:
+                        stage = nullcontext() if parallel is None else parallel.local_stage()
+                        with stage:
+                            if root:
+                                checkpoint_physics = native.CheckpointPhysics(scf_input.checkpoint)
+                                restart_checkpoint = checkpoint_physics.restart_checkpoint(
+                                    density,
+                                    potential,
+                                    _checkpoint_annotations(
+                                        scf_input,
+                                        iteration,
+                                        total,
+                                        reference_constant=current.reference_constant,
+                                        reference_rms=current.reference_rms,
+                                    ),
+                                )
+                    if not root:
+                        return None
+                    return NmtoScfResult(
+                        iterations=iteration,
+                        total_energy=total,
+                        chemical_potential=current.occupations.chemical_potential,
+                        density=density,
+                        potential=potential,
+                        bands=current.bands,
+                        occupations=current.occupations,
+                        energy_history=np.asarray(energy_history),
+                        convergence_history=np.asarray(convergence_history),
+                        valence_normalization_history=np.asarray(
+                            valence_normalization_history
+                        ),
+                        represented_valence_history=np.asarray(represented_history),
+                        projection_charge_error_history=np.asarray(projection_history),
+                        correction_antihermitian_norm_history=np.asarray(antihermitian_history),
+                        reference_constant_history=np.asarray(reference_constant_history),
+                        reference_rms_history=np.asarray(reference_rms_history),
+                        k_sampling=scf_input.k_mesh_reduction,
+                        _restart_checkpoint=restart_checkpoint,
+                    )
+                with timed_phase("mix", timing, parallel):
+                    with nullcontext() if parallel is None else parallel.local_stage():
+                        if root:
+                            density = mixer.step(density, current.output_density).density()
+                previous_total = total
     raise RuntimeError(
         f"NMTO SCF did not converge after {settings.max_iterations} iterations; "
         f"density_rms={convergence_history[-1][0]}, energy_change={convergence_history[-1][1]}"
@@ -885,24 +908,16 @@ def _solve_nmto_iteration(
     potential: object | None,
     core: object | None,
     *,
+    geometries: tuple[PeriodicUswGeometry, ...],
+    k_weights: FloatArray,
+    symmetry_tables: DensitySymmetryTables,
     parallel: NmtoParallel | None = None,
     timing: PhaseTiming | None = None,
 ) -> _NmtoIteration:
     settings = scf_input.settings
     direct = scf_input.lattice
-    reciprocal = 2.0 * np.pi * np.linalg.inv(direct).T
-    if scf_input.k_mesh_reduction is None:
-        k_fractional, k_weights = _regular_k_mesh(settings.k_mesh, settings.k_shift)
-    else:
-        k_fractional = scf_input.k_mesh_reduction.irreducible_points
-        k_weights = scf_input.k_mesh_reduction.weights
-    k_cartesian = k_fractional @ reciprocal
-    site_cartesian = scf_input.fractional_positions @ direct
-    channels = tuple(
-        RealHarmonic(l, m)
-        for l in range(settings.l_max + 1)
-        for m in range(-l, l + 1)
-    )
+    channels = geometries[0].channels
+    k_cartesian = np.stack([geometry.k for geometry in geometries])
     omt_radii = (
         scf_input.potential_sphere_radii if settings.reference_potential == "omt" else None
     )
@@ -923,16 +938,7 @@ def _solve_nmto_iteration(
     reference_rms = np.nan if reference is None else reference.diagnostics.weighted_rms
     interstitial_energies = np.asarray(settings.energy_mesh) - interstitial_zero
     with timed_phase("nmto.periodic_samples", timing, parallel):
-        periodic_samples = _periodic_samples(
-            direct,
-            site_cartesian,
-            scf_input.muffin_tin_radii,
-            channels,
-            k_cartesian,
-            interstitial_energies,
-            settings,
-            parallel,
-        )
+        periodic_samples = _periodic_samples(geometries, interstitial_energies, parallel)
 
     with timed_phase("nmto.matrices", timing, parallel):
         results = _periodic_nmto_results(
@@ -940,19 +946,6 @@ def _solve_nmto_iteration(
             settings.energy_mesh,
             jets,
             parallel,
-        )
-
-    if parallel is None:
-        core_electrons = float(np.sum(core.requested_charges()))
-    else:
-        core_electrons = None
-        with parallel.local_stage():
-            if parallel.rank == 0:
-                core_electrons = float(np.sum(core.requested_charges()))
-        core_electrons = parallel.comm.bcast(core_electrons, root=0)
-    with timed_phase("nmto.bands.initial", timing, parallel):
-        bands, occupations = _bands_and_occupations(
-            results, k_weights, settings, core_electrons, parallel
         )
 
     evaluator = PeriodicNmtoBasisEvaluator(
@@ -965,8 +958,6 @@ def _solve_nmto_iteration(
         k_cartesian=k_cartesian,
         k_weights=k_weights,
         results=results,
-        bands=bands,
-        occupations=occupations,
         periodic_samples=periodic_samples,
         radial_samples=radial_samples,
         symmetry=scf_input.symmetry_dataset,
@@ -981,7 +972,9 @@ def _solve_nmto_iteration(
         raw = raw_full_potential_corrections(
             evaluator, potential_samples, interstitial_zero, parallel=parallel, reference=reference
         )
-        corrections = 0.5 * (raw + raw.conj().swapaxes(1, 2))
+        adjoint = raw.conj().swapaxes(1, 2)
+        antihermitian = np.linalg.norm(raw - adjoint, axis=(1, 2))
+        corrections = 0.5 * (raw + adjoint)
 
     results = tuple(
         replace(
@@ -997,41 +990,39 @@ def _solve_nmto_iteration(
         )
         for result, correction in zip(results, corrections, strict=True)
     )
+    if parallel is None:
+        core_electrons = float(np.sum(core.requested_charges()))
+    else:
+        core_electrons = None
+        with parallel.local_stage():
+            if parallel.rank == 0:
+                core_electrons = float(np.sum(core.requested_charges()))
+        core_electrons = parallel.comm.bcast(core_electrons, root=0)
     with timed_phase("nmto.bands.corrected", timing, parallel):
         bands, occupations = _bands_and_occupations(
             results, k_weights, settings, core_electrons, parallel
         )
 
-    evaluator = replace(evaluator, results=results, bands=bands, occupations=occupations)
     with timed_phase("nmto.density", timing, parallel):
         valence = assemble_nmto_regional_density(
             scf_input.native,
             scf_input.structure,
             scf_input.field_layout,
-            scf_input.g_vectors,
-            scf_input.density_l_max,
             evaluator,
+            nmto_density_matrices(bands, occupations),
             parallel=parallel,
+            symmetry_tables=symmetry_tables,
         )
 
-    represented_electrons = None
+    represented_electrons = valence_normalization = output_density = None
     with timed_phase("nmto.density.normalization", timing, parallel):
-        if parallel is None:
-            represented_electrons = float(valence.electron_count())
-            valence_normalization = occupations.electron_count / represented_electrons
-            zero = valence.difference(valence)
-            valence = zero.add_scaled(valence_normalization, valence)
-            output_density = valence.add_scaled(1.0, core.density())
-        else:
-            valence_normalization = None
-            output_density = None
-            with parallel.local_stage():
-                if parallel.rank == 0:
-                    represented_electrons = float(valence.electron_count())
-                    valence_normalization = occupations.electron_count / represented_electrons
-                    zero = valence.difference(valence)
-                    valence = zero.add_scaled(valence_normalization, valence)
-                    output_density = valence.add_scaled(1.0, core.density())
+        with nullcontext() if parallel is None else parallel.local_stage():
+            if parallel is None or parallel.rank == 0:
+                represented_electrons = float(valence.electron_count())
+                valence_normalization = occupations.electron_count / represented_electrons
+                valence = valence.add_scaled(valence_normalization - 1.0, valence)
+                output_density = valence.add_scaled(1.0, core.density())
+        if parallel is not None:
             valence_normalization = parallel.comm.bcast(valence_normalization, root=0)
     return _NmtoIteration(
         bands,
@@ -1039,130 +1030,137 @@ def _solve_nmto_iteration(
         output_density,
         valence_normalization,
         represented_electrons=represented_electrons,
+        correction_antihermitian_norms=antihermitian,
         reference_constant=float(interstitial_zero),
         reference_rms=float(reference_rms),
     )
 
 
-def _periodic_samples(
-    direct_lattice: FloatArray,
-    site_cartesian: FloatArray,
-    muffin_tin_radii: FloatArray,
-    channels: tuple[RealHarmonic, ...],
-    k_cartesian: FloatArray,
-    interstitial_energies: FloatArray,
-    settings: NmtoScfSettings,
+def _prepare_periodic_basis(
+    scf_input: NmtoScfInput,
     parallel: NmtoParallel | None,
-) -> tuple[tuple[PeriodicUswSample, ...], ...]:
-    def build(k_point: FloatArray) -> tuple[PeriodicUswSample, ...]:
-        geometry = PeriodicUswGeometry(
-            lattice=direct_lattice,
-            sites=site_cartesian,
-            radii=muffin_tin_radii,
+) -> tuple[tuple[PeriodicUswGeometry, ...], FloatArray, DensitySymmetryTables]:
+    """Construct the k mesh, periodic geometry and density transforms once per run."""
+    settings = scf_input.settings
+    reduction = scf_input.k_mesh_reduction
+    if reduction is None:
+        fractional, weights = _regular_k_mesh(settings.k_mesh, settings.k_shift)
+    else:
+        fractional, weights = reduction.irreducible_points, reduction.weights
+    symmetry_tables = build_density_symmetry_tables(
+        scf_input.g_vectors, scf_input.density_l_max, scf_input.fractional_positions,
+        scf_input.lattice, scf_input.symmetry_dataset,
+        None if reduction is None else reduction.active_operation_indices,
+    )
+    reciprocal = 2.0 * np.pi * np.linalg.inv(scf_input.lattice).T
+    k_points = fractional @ reciprocal
+    sites = scf_input.fractional_positions @ scf_input.lattice
+    channels = tuple(
+        RealHarmonic(l, m)
+        for l in range(settings.l_max + 1)
+        for m in range(-l, l + 1)
+    )
+
+    def geometry(k_index: int, shared: PeriodicUswArrays | None = None) -> PeriodicUswGeometry:
+        return PeriodicUswGeometry(
+            lattice=scf_input.lattice,
+            sites=sites,
+            radii=scf_input.muffin_tin_radii,
             channels=channels,
-            k=k_point,
+            k=k_points[k_index],
             g_cutoff=settings.reciprocal_cutoff,
             reference_energy=settings.reference_energy,
             lattice_radius=settings.lattice_sum_radius,
-        )
-        return tuple(
-            geometry.sample(float(energy)) for energy in interstitial_energies
+            shared=shared,
         )
 
+    k_count = len(k_points)
     if parallel is None:
-        return tuple(build(k_point) for k_point in k_cartesian)
+        return tuple(geometry(i) for i in range(k_count)), weights, symmetry_tables
 
-    owned: dict[int, tuple[PeriodicUswSample, ...]] = {}
+    # The owner of k is k % size. Only the reciprocal dimension varies with
+    # k; contiguous spans avoid padding every k to the largest plane-wave set.
+    counts = parallel.shared_array((k_count,), np.int64)
     with parallel.local_stage():
-        for k_index in parallel.indices(len(k_cartesian)):
-            owned[k_index] = build(k_cartesian[k_index])
-    result = []
-    for k_index, k_point in enumerate(k_cartesian):
-        owner = k_index % parallel.size
-        result.append(
-            _share_periodic_sample_set(
-                owned.pop(k_index, None),
-                owner,
-                direct_lattice,
-                site_cartesian,
-                muffin_tin_radii,
-                channels,
-                k_point,
-                interstitial_energies,
-                settings,
-                parallel,
-            )
-        )
-    return tuple(result)
+        owned = {i: geometry(i) for i in parallel.indices(k_count)}
+        for i, item in owned.items():
+            counts[i] = len(item.wave_vectors)
+    parallel.publish(counts)
+    offsets = np.cumsum(np.r_[0, counts])
+    spans = list(zip(offsets[:-1], offsets[1:], strict=True))
+    size = len(sites) * len(channels)
+    vectors = parallel.shared_array((offsets[-1], 3), np.float64)
+    indices = parallel.shared_array((offsets[-1], 3), np.int64)
+    kinetic = parallel.shared_array((offsets[-1],), np.float64)
+    form = parallel.shared_array((offsets[-1], size), np.complex128)
+    boundary = parallel.shared_array((k_count, size, size), np.complex128)
+    with parallel.local_stage():
+        for i, item in owned.items():
+            block = slice(*spans[i])
+            vectors[block] = item.wave_vectors
+            indices[block] = item.reciprocal_indices
+            kinetic[block] = item.kinetic_energies
+            form[block] = item.form_factors
+            boundary[i] = item.reference_boundary
+    for array in (vectors, indices, kinetic, form):
+        parallel.publish_blocks(array, spans)
+        array.flags.writeable = False
+    parallel.publish(boundary)
+    boundary.flags.writeable = False
+    # Negative-reference radial factors and translations are k-independent.
+    first = owned.get(0)
+    translations = parallel.broadcast_array(None if first is None else first.translations)
+    regular = parallel.broadcast_array(None if first is None else first.reference_regular)
+    hankel = parallel.broadcast_array(None if first is None else first.reference_hankel)
+    geometries = tuple(
+        geometry(i, PeriodicUswArrays(
+            translations, vectors[start:stop], indices[start:stop], kinetic[start:stop],
+            form[start:stop], boundary[i], regular, hankel,
+        ))
+        for i, (start, stop) in enumerate(spans)
+    )
+    return geometries, weights, symmetry_tables
 
 
-def _share_periodic_sample_set(
-    source: tuple[PeriodicUswSample, ...] | None,
-    owner: int,
-    direct_lattice: FloatArray,
-    site_cartesian: FloatArray,
-    muffin_tin_radii: FloatArray,
-    channels: tuple[RealHarmonic, ...],
-    k_point: FloatArray,
+def _periodic_samples(
+    geometries: tuple[PeriodicUswGeometry, ...],
     interstitial_energies: FloatArray,
-    settings: NmtoScfSettings,
-    parallel: NmtoParallel,
-) -> tuple[PeriodicUswSample, ...]:
-    geometry_source = None if source is None else source[0].geometry
-    geometry = object.__new__(PeriodicUswGeometry)
-    for name, value in (
-        ("lattice", direct_lattice),
-        ("sites", site_cartesian),
-        ("radii", muffin_tin_radii),
-        ("channels", channels),
-        ("k", k_point),
-        ("g_cutoff", settings.reciprocal_cutoff),
-        ("reference_energy", settings.reference_energy),
-        ("lattice_radius", settings.lattice_sum_radius),
-        ("volume", float(abs(np.linalg.det(direct_lattice)))),
-    ):
-        object.__setattr__(geometry, name, value)
-    for name in (
-        "translations",
-        "wave_vectors",
-        "reciprocal_indices",
-        "kinetic_energies",
-        "form_factors",
-        "reference_boundary",
-        "reference_regular",
-        "reference_hankel",
-    ):
-        object.__setattr__(
-            geometry,
-            name,
-            parallel.broadcast_array(
-                None if geometry_source is None else getattr(geometry_source, name),
-                owner=owner,
-            ),
+    parallel: NmtoParallel | None,
+) -> tuple[tuple[PeriodicUswSample, ...], ...]:
+    if parallel is None:
+        return tuple(
+            tuple(geometry.sample(float(energy)) for energy in interstitial_energies)
+            for geometry in geometries
         )
-    samples = []
-    for energy_index, energy in enumerate(interstitial_energies):
-        sample_source = None if source is None else source[energy_index]
-        arrays = {
-            name: parallel.broadcast_array(
-                None if sample_source is None else getattr(sample_source, name),
-                owner=owner,
-            )
-            for name in (
-                "slope",
-                "slope_derivative",
-                "boundary_inverse",
-                "fourier_coefficients",
-            )
-        }
-        samples.append(
-            PeriodicUswSample(
-                geometry=geometry,
-                energy=float(energy),
-                **arrays,
-            )
+
+    k_count = len(geometries)
+    node_count = len(interstitial_energies)
+    size = len(geometries[0].reference_regular)
+    matrices = parallel.shared_array((k_count, node_count, 3, size, size), np.complex128)
+    offsets = np.cumsum([0] + [node_count * len(g.wave_vectors) for g in geometries])
+    spans = list(zip(offsets[:-1], offsets[1:], strict=True))
+    coefficients = parallel.shared_array((offsets[-1], size), np.complex128)
+    fourier = [
+        coefficients[start:stop].reshape(node_count, -1, size) for start, stop in spans
+    ]
+    with parallel.local_stage():
+        for i in parallel.indices(k_count):
+            for node, energy in enumerate(interstitial_energies):
+                sample = geometries[i].sample(float(energy))
+                matrices[i, node] = sample.slope, sample.slope_derivative, sample.boundary_inverse
+                fourier[i][node] = sample.fourier_coefficients
+    parallel.publish(matrices)
+    parallel.publish_blocks(coefficients, spans)
+    matrices.flags.writeable = False
+    for block in fourier:
+        block.flags.writeable = False
+    return tuple(
+        tuple(
+            PeriodicUswSample(geometry, float(energy), *matrices[i, node], fourier[i][node])
+            for node, energy in enumerate(interstitial_energies)
         )
-    return tuple(samples)
+        for i, geometry in enumerate(geometries)
+    )
 
 
 def _periodic_nmto_results(
@@ -1188,53 +1186,37 @@ def _periodic_nmto_results(
     k_count = len(periodic_samples)
     energy_count = len(energy_mesh)
     basis_size = len(jets.kink_radii)
-    result_shape = (k_count, energy_count, basis_size, basis_size)
-    matrix_shape = (k_count, basis_size, basis_size)
-    green = parallel.shared_array(result_shape, np.complex128)
-    green_derivatives = parallel.shared_array(result_shape, np.complex128)
-    lagrange_matrices = parallel.shared_array(result_shape, np.complex128)
-    hamiltonians = parallel.shared_array(matrix_shape, np.complex128)
-    overlaps = parallel.shared_array(matrix_shape, np.complex128)
-    lowdin_transformations = parallel.shared_array(matrix_shape, np.complex128)
-    lowdin_hamiltonians = parallel.shared_array(matrix_shape, np.complex128)
-    overlap_eigenvalues = parallel.shared_array((k_count, basis_size), np.float64)
+    shape = (basis_size, basis_size)
+    nodes = parallel.shared_array((k_count, 3, energy_count, *shape), np.complex128)
+    matrices = parallel.shared_array((k_count, 4, *shape), np.complex128)
+    eigenvalues = parallel.shared_array((k_count, basis_size), np.float64)
     with parallel.local_stage():
-        for k_index in parallel.indices(k_count):
-            result = build(periodic_samples[k_index])
-            green[k_index] = result.green
-            green_derivatives[k_index] = result.green_derivatives
-            lagrange_matrices[k_index] = result.lagrange_matrices
-            hamiltonians[k_index] = result.hamiltonian
-            overlaps[k_index] = result.overlap
-            lowdin_transformations[k_index] = result.lowdin.transformation
-            lowdin_hamiltonians[k_index] = result.lowdin.hamiltonian
-            overlap_eigenvalues[k_index] = result.lowdin.overlap_eigenvalues
-    for array in (
-        green,
-        green_derivatives,
-        lagrange_matrices,
-        hamiltonians,
-        overlaps,
-        lowdin_transformations,
-        lowdin_hamiltonians,
-        overlap_eigenvalues,
-    ):
+        for i in parallel.indices(k_count):
+            result = build(periodic_samples[i])
+            nodes[i] = result.green, result.green_derivatives, result.lagrange_matrices
+            matrices[i] = (
+                result.hamiltonian, result.overlap,
+                result.lowdin.transformation, result.lowdin.hamiltonian,
+            )
+            eigenvalues[i] = result.lowdin.overlap_eigenvalues
+    for array in (nodes, matrices, eigenvalues):
         parallel.publish(array)
+        array.flags.writeable = False
     return tuple(
         NmtoResult(
             energies=np.asarray(energy_mesh),
-            green=green[k_index],
-            green_derivatives=green_derivatives[k_index],
-            lagrange_matrices=lagrange_matrices[k_index],
-            hamiltonian=hamiltonians[k_index],
-            overlap=overlaps[k_index],
+            green=nodes[i, 0],
+            green_derivatives=nodes[i, 1],
+            lagrange_matrices=nodes[i, 2],
+            hamiltonian=matrices[i, 0],
+            overlap=matrices[i, 1],
             lowdin=LowdinResult(
-                transformation=lowdin_transformations[k_index],
-                hamiltonian=lowdin_hamiltonians[k_index],
-                overlap_eigenvalues=overlap_eigenvalues[k_index],
+                transformation=matrices[i, 2],
+                hamiltonian=matrices[i, 3],
+                overlap_eigenvalues=eigenvalues[i],
             ),
         )
-        for k_index in range(k_count)
+        for i in range(k_count)
     )
 
 
