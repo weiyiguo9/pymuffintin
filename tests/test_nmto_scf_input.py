@@ -380,9 +380,9 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
         )
     )
     assert omt["nmto.recipe.reference_potential"] == "omt-shells"
-    assert omt["nmto.recipe.reference_constant"] == "least-squares"
-    assert omt["nmto.recipe.shell_fit"] == "c2-quintic"
-    assert omt["nmto.recipe.shell_control_policy"] == "weighted-svd-gain15"
+    assert omt["nmto.recipe.reference_constant"] == "continuous-l2"
+    assert omt["nmto.recipe.shell_fit"] == "c2-hermite-degree-7"
+    assert omt["nmto.recipe.shell_control_policy"] == "fixed-2-bubble-galerkin-v1"
     assert omt["nmto.recipe.augmentation"] == "single-hard-sphere+additive-shells"
     assert omt["nmto.recipe.potential_sphere_radii_bohr"] == "1.7,1.7"
     np.testing.assert_allclose(

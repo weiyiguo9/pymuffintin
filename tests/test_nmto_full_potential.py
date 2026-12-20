@@ -5,6 +5,7 @@ import pytest
 
 from pymuffintin.mto.full_potential import (
     PotentialSamples,
+    RegionalPotentialField,
     quadrature_overlap,
     sample_potential_fields,
 )
@@ -42,10 +43,14 @@ def test_quadrature_overlap_uses_bare_weights_and_all_kh_components() -> None:
         active_angular=np.zeros((2, 2)),
         active_gradients=np.zeros((2, 3, 2)),
         site_centers=np.array([[0.0, 4.0, 0.0]]),
-        radii=(np.array([3.0]),),
+        field=RegionalPotentialField(
+            g_vectors=np.zeros((1, 3), dtype=int), raw_coefficients=np.zeros(1, complex),
+            radii=(np.array([3.0]),), channels=((RealHarmonic(0, 0),),),
+            mt_coefficients=(np.array([[np.sqrt(np.pi)]], complex),),
+            angular_basis="complex-condon-shortley",
+        ),
         radial_weights=(np.array([2.0]),),
         full_potential=(np.array([[3.0, 10.0]]),),
-        spherical=(np.array([0.5]),),
     )
 
     # Point weights are (0.5, 0.5, 2, 6); the KH norm adds 8 * 30 at each k.

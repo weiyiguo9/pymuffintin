@@ -6,6 +6,7 @@ import pytest
 
 from pymuffintin.mto import (
     BoundaryJets,
+    OmtFitMoments,
     RealHarmonic,
     build_kink_mesh,
     build_nmto,
@@ -26,7 +27,7 @@ def _checkpoint_physics():
     return mt.CheckpointPhysics(checkpoint)
 
 
-def test_frozen_hydrogen_radial_omt_overlap_fractions_and_rms_trend() -> None:
+def test_frozen_hydrogen_omt_overlap_and_sampling_invariance() -> None:
     physics = _checkpoint_physics()
     frozen = physics.export_frozen_potential()
     mesh = frozen["mt_mesh_radii"]
@@ -35,21 +36,12 @@ def test_frozen_hydrogen_radial_omt_overlap_fractions_and_rms_trend() -> None:
 
     lattice = 8.0 * np.eye(3)
     centers = np.array([[2.0, 4.0, 4.0]])
-    axis = (np.arange(16) + 0.5) * 0.5
-    points = np.array(np.meshgrid(axis, axis, axis, indexing="ij")).reshape(3, -1).T
-    displacement = points - centers[0]
-    displacement -= np.rint(displacement / 8.0) * 8.0
-    distances = np.linalg.norm(displacement, axis=1)
     hard_radius = 1.0
-    inside = distances <= hard_radius
-    interstitial_points = points[~inside]
-    sphere_points = points[inside]
     derivatives = endpoint_derivatives(mesh, radial_potential, right=True)
     pinned = np.array([[radial_potential[-1], *derivatives]])
 
     potential_radii = (3.2, 4.0, 4.8)
-    # At fixed radius, adding knots gives nested spaces for the pinned tail.
-    # Changing the radius moves the outer endpoint constraints instead.
+    # Changing the sampling mesh alone must not change the continuous fit.
     knot_sets = tuple(np.linspace(hard_radius, radius, 5) for radius in potential_radii)
     refined_knots = np.linspace(hard_radius, potential_radii[-1], 17)
     *fits, refined = (
@@ -60,12 +52,8 @@ def test_frozen_hydrogen_radial_omt_overlap_fractions_and_rms_trend() -> None:
             potential_radii=knots[-1:],
             shell_knots=(knots,),
             hard_sphere_jets=pinned,
-            interstitial_points=interstitial_points,
-            interstitial_values=np.zeros(len(interstitial_points)),
-            interstitial_weights=np.ones(len(interstitial_points)),
-            sphere_points=sphere_points,
-            sphere_residuals=np.zeros(len(sphere_points)),
-            sphere_weights=np.ones(len(sphere_points)),
+            # Zero interstitial field and spherical interiors: Y vanishes.
+            moments=OmtFitMoments(0.0, 0.0, (np.zeros(5),)),
         )
         for knots in (*knot_sets, refined_knots)
     )
@@ -73,7 +61,9 @@ def test_frozen_hydrogen_radial_omt_overlap_fractions_and_rms_trend() -> None:
         [fit.diagnostics.maximum_overlap_fraction for fit in fits],
         [-0.2, 0.0, 0.2],
     )
-    assert refined.diagnostics.weighted_rms < fits[-1].diagnostics.weighted_rms
+    assert refined.diagnostics.weighted_rms == fits[-1].diagnostics.weighted_rms
+    assert refined.constant == fits[-1].constant
+    np.testing.assert_array_equal(refined.shell_splines[0].c, fits[-1].shell_splines[0].c)
 
 
 def test_frozen_hydrogen_n2_s_nmto_agrees_with_gamma_lapw_within_2_millihartree() -> None:

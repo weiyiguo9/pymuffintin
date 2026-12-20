@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from pymuffintin.mto import scf
 from pymuffintin.mto.parallel import NmtoParallel
 from pymuffintin.mto.scf import _prepare_periodic_basis, _solve_nmto_iteration
 
@@ -163,7 +164,7 @@ def test_nmto_fixed_blocks_share_readonly_source() -> None:
      ("omt", 3, "radial.reference")],
 )
 def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
-    route: str, shell_intervals: int, preparation: str
+    route: str, shell_intervals: int, preparation: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     MPI = _mpi()
     comm = MPI.COMM_WORLD
@@ -176,6 +177,15 @@ def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
             shell_intervals * increment
         )
     phases = []
+    references = []
+    sample_radials = scf.sample_nmto_radials
+
+    def capture_reference(*args, **kwargs):
+        result = sample_radials(*args, **kwargs)
+        references.append(result[0])
+        return result
+
+    monkeypatch.setattr(scf, "sample_nmto_radials", capture_reference)
 
     def timing(phase, seconds):
         if phase.startswith(("radial", "nmto.bands.")):
@@ -213,6 +223,15 @@ def test_nmto_hydrogen_iteration_serial_matches_mpi_density_and_bands(
             distributed_density = _export_density(distributed.output_density)
         else:
             assert distributed.output_density is None
+
+    if route == "omt":
+        serial_fit, distributed_fit = references
+        assert serial_fit.constant == distributed_fit.constant
+        assert serial_fit.diagnostics.weighted_rms == distributed_fit.diagnostics.weighted_rms
+        if shell_intervals:
+            np.testing.assert_array_equal(
+                serial_fit.shell_splines[0].c, distributed_fit.shell_splines[0].c
+            )
 
     for key, reference in serial_projected.items():
         assert np.all(np.isfinite(projected[key]))

@@ -27,7 +27,13 @@ def _first_step(problem: NmtoScfInput) -> scf._NmtoIteration:
 
 def test_cubic_diamond_first_step_occupancy_and_band_window() -> None:
     pytest.importorskip("libmuffintin")
-    step = _first_step(cubic_diamond_input())
+    with patch.object(
+        scf, "raw_full_potential_corrections", wraps=scf.raw_full_potential_corrections
+    ) as correction:
+        step = _first_step(cubic_diamond_input())
+    reference = correction.call_args.kwargs["reference"]
+    for shell in reference.shell_splines:
+        assert shell.k == 7 and len(np.unique(shell.t)) == 2
 
     occupied_electrons = 32.0
     assert step.occupations.electron_count == pytest.approx(occupied_electrons, abs=1e-10)
@@ -53,5 +59,4 @@ def test_primitive_diamond_reference_ranks(route: str, tmp_path: Path) -> None:
         assert np.linalg.matrix_rank(result.overlap) == 8
     if route == "omt":
         fit = correction.call_args.kwargs["reference"].diagnostics
-        assert not fit.interstitial_mean_anchor
-        assert fit.smallest_singular_value > 1e-12 * fit.largest_singular_value
+        assert fit.smallest_scaled_eigenvalue > 1e-12 * fit.largest_scaled_eigenvalue

@@ -1,110 +1,62 @@
-from types import SimpleNamespace
-
 import numpy as np
-import pytest
-from scipy.interpolate import BSpline
+from numpy.polynomial import Polynomial
+from scipy.integrate import quad_vec
 
+from pymuffintin.mto.full_potential import RegionalPotentialField
 from pymuffintin.mto.omt import (
+    OmtFitMoments,
     fit_omt_shells,
     nearest_neighbor_distance,
     overlap_fractions,
+    radial_basis,
 )
+from pymuffintin.mto.omt_projection import project_omt_field, radial_moments
 from pymuffintin.mto.potential import fit_omt_radial_wells
+from pymuffintin.mto.usw import RealHarmonic
 
 
-def test_sparse_shell_rows_do_not_create_off_grid_excursions() -> None:
-    # The first site has three samples clustered at its zero-jet end.
-    # The second has the same count but well-separated observations.
-    centers = np.array([[0.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
-    knots = np.geomspace(1.0, 2.0, 17)
-    constant = -0.4
-    amplitudes = np.array([0.8, -0.6])
-
-    def shape(x):
-        return (1 - x)**3 * (1 + 3*x + 6*x**2)
-
-    x = np.array([[0.98, 0.99, 0.995], [0.25, 0.5, 0.75]])
-    points = centers[:, None] + (1 + x[..., None]) * [1, 0, 0]
-    fit = fit_omt_shells(
-        lattice=10.0 * np.eye(3), centers=centers, hard_radii=np.ones(2),
-        potential_radii=np.full(2, 2.0), shell_knots=(knots, knots),
-        hard_sphere_jets=np.column_stack((constant + amplitudes, np.zeros((2, 2)))),
-        interstitial_points=np.vstack((points.reshape(-1, 3), [7.0, 0.0, 0.0])),
-        interstitial_values=constant + np.r_[(amplitudes[:, None] * shape(x)).ravel(), 0.0],
-        interstitial_weights=np.ones(7),
-    )
-    counts = fit.diagnostics.free_controls_per_site
-    assert counts[0] == 0 and 0 < counts[1] <= 3
-    assert not fit.diagnostics.interstitial_mean_anchor
-    grid = np.linspace(0.0, 1.0, 257)
-    for site, amplitude in enumerate(amplitudes):
-        np.testing.assert_allclose(
-            fit.shell_potential(site, 1 + grid), amplitude * shape(grid), rtol=0, atol=1e-12
-        )
-
-
-def test_hermite_shell_with_no_observable_background_uses_interstitial_mean() -> None:
-    # Right above a, the Hermite tail cancels almost the entire V0 column.
-    fit = fit_omt_shells(
-        lattice=6.0 * np.eye(3), centers=np.zeros((1, 3)), hard_radii=np.ones(1),
-        potential_radii=np.array([2.0]), shell_knots=(np.array([1.0, 2.0]),),
-        hard_sphere_jets=np.array([[-0.9, 0.0, 0.0]]),
-        interstitial_points=np.array([[1.001, 0.0, 0.0], [1.002, 0.0, 0.0]]),
-        interstitial_values=np.array([-0.3, -0.1]), interstitial_weights=np.array([3.0, 1.0]),
-    )
-    assert fit.diagnostics.interstitial_mean_anchor
-    np.testing.assert_allclose(fit.constant, -0.25, atol=1e-14)
-    np.testing.assert_allclose(fit.shell_potential(0, np.array([1.0, 2.0])), [-0.65, 0.0])
-
-
-def _analytic_tail(r: np.ndarray) -> np.ndarray:
-    x = 2 * (r - 1)
-    return (1 - x)**3 * (1 + 3*x + 6*x**2) * np.exp(-r)
-
-
-def test_resolved_analytic_shell_keeps_all_fifteen_controls() -> None:
-    # S1v2 Q1: the final observation fixes V0 and the other 15 fix the tail.
-    knots = np.geomspace(1.0, 1.5, 17)
-
-    jet = np.exp(-1.0) * np.array([1.0, -1.0, 1.0])
-    fit = fit_omt_shells(
-        lattice=6.0 * np.eye(3), centers=np.zeros((1, 3)), hard_radii=np.ones(1),
-        potential_radii=np.array([1.5]), shell_knots=(knots,), hard_sphere_jets=jet[None],
-        interstitial_points=knots[1:, None] * [1.0, 0.0, 0.0],
-        interstitial_values=_analytic_tail(knots[1:]), interstitial_weights=np.ones(16),
-    )
-    assert fit.diagnostics.free_controls_per_site == (15,)
-    grid = np.linspace(1.0, 1.5, 4097)[1:-1]
-    spline = fit.shell_splines[0]
-    np.testing.assert_allclose(spline(grid), _analytic_tail(grid), rtol=0, atol=1e-8)
-    for order, bound in enumerate((1e-13, 1e-12, 1e-10)):
-        np.testing.assert_allclose(
-            spline([1.0, 1.5], nu=order), [jet[order], 0.0], rtol=0, atol=bound
-        )
-
-
-@pytest.mark.parametrize("knot_count", [17, 7])
-def test_dense_radial_fit_keeps_all_supported_controls(knot_count: int) -> None:
-    knots = np.geomspace(1.0, 1.5, knot_count)
-    # Integrate r² dr off the knots, including one exterior panel for V0.
+def _one_site_fit(knots, jet, constant, tail):
+    # The target is constant + tail on the shell and constant beyond it.
     nodes, weights = np.polynomial.legendre.leggauss(20)
-    edges = np.r_[knots, 2.0]
-    half = np.diff(edges)[:, None] / 2
-    radii = (edges[:-1, None] + half * (1 + nodes)).ravel()
-    fit = fit_omt_shells(
-        lattice=6.0 * np.eye(3), centers=np.zeros((1, 3)), hard_radii=np.ones(1),
-        potential_radii=np.array([1.5]), shell_knots=(knots,),
-        hard_sphere_jets=np.exp(-1.0) * np.array([[1.0, -1.0, 1.0]]),
-        interstitial_points=radii[:, None] * [1.0, 0.0, 0.0],
-        interstitial_values=np.where(radii < 1.5, _analytic_tail(radii), 0.0),
-        interstitial_weights=radii**2 * (half * weights).ravel(),
+    half = np.diff(knots)[:, None] / 2
+    r = knots[:-1, None] + half * (1 + nodes)
+    measure = 4 * np.pi * r**2 * half * weights
+    exterior = 6**3 - (4 * np.pi / 3) * knots[-1]**3
+    values = constant + tail(r)
+    moments = OmtFitMoments(
+        exterior * constant + np.sum(measure * values),
+        exterior * constant**2 + np.sum(measure * values**2),
+        (radial_moments(knots, lambda radii: constant + tail(radii)),),
     )
-    assert fit.diagnostics.free_controls_per_site == (knot_count - 2,)
-    if knot_count == 17:
-        grid = np.linspace(1.0, 1.5, 4097)[1:-1]
-        np.testing.assert_allclose(
-            fit.shell_potential(0, grid), _analytic_tail(grid), rtol=0, atol=1e-8
+    return fit_omt_shells(
+        lattice=6.0 * np.eye(3), centers=np.zeros((1, 3)), hard_radii=knots[:1],
+        potential_radii=knots[-1:], shell_knots=(knots,), hard_sphere_jets=jet[None],
+        moments=moments,
+    )
+
+
+def test_septic_fit_is_independent_of_the_native_sampling_mesh() -> None:
+    width = 0.5
+    constant = -0.25
+    x = Polynomial([0.0, 1.0])
+    tail = (1 - x)**3 * (-0.7 + 0.25*x - 0.1*x**2 + 0.8*x**3 - 0.55*x**4)
+    jet = np.array([tail.deriv(j)(0.0) / width**j for j in range(3)])
+    jet[0] += constant
+    grid = np.linspace(1.0, 1.5, 257)
+    for count in (2, 7, 17):
+        fit = _one_site_fit(
+            np.geomspace(1.0, 1.5, count), jet, constant, lambda r: tail((r - 1) / width)
         )
+        spline = fit.shell_splines[0]
+        assert spline.k == 7
+        np.testing.assert_array_equal(np.unique(spline.t), [1.0, 1.5])
+        np.testing.assert_allclose(fit.constant, constant, rtol=0, atol=1e-13)
+        np.testing.assert_allclose(spline(grid), tail((grid - 1) / width), rtol=0, atol=1e-12)
+        for j, atol in enumerate((1e-13, 1e-12, 1e-10)):
+            np.testing.assert_allclose(
+                spline([1.0, 1.5], nu=j), [jet[j] - (fit.constant if j == 0 else 0), 0],
+                rtol=0, atol=atol,
+            )
 
 
 def test_radial_extension_uses_the_interior_jet_and_the_fitted_tail() -> None:
@@ -112,116 +64,151 @@ def test_radial_extension_uses_the_interior_jet_and_the_fitted_tail() -> None:
     increment = np.log(4.0) / 16
     interior = mesh**4 - 2.0 * mesh
     outer = np.exp(3 * increment)
-    distances = np.linspace(1.01, 1.8, 32)
-    samples = SimpleNamespace(
-        site_centers=np.zeros((1, 3)), radii=(mesh,), spherical=(interior,),
-        interstitial_points=distances[:, None] * [1.0, 0.0, 0.0],
-        interstitial_values=np.zeros_like(distances), volume_weight=1.0,
-        full_potential=(interior[:, None],),
-        sphere_points=lambda site: mesh[:, None] * [1.0, 0.0, 0.0],
-        sphere_weights=lambda site: np.ones_like(mesh),
+    field = RegionalPotentialField(
+        g_vectors=np.zeros((1, 3), dtype=int), raw_coefficients=np.zeros(1, complex),
+        radii=(mesh,), channels=((RealHarmonic(0, 0),),),
+        mt_coefficients=(np.sqrt(4 * np.pi) * interior[None],),
+        angular_basis="real-tesseral-condon-shortley",
     )
     fit, meshes, wells = fit_omt_radial_wells(
-        5.0 * np.eye(3), np.array([1.0]), np.array([outer]), np.array([increment]), samples
+        5.0 * np.eye(3), np.zeros((1, 3)), np.array([1.0]), np.array([outer]),
+        np.array([increment]), field,
     )
     spline = fit.shell_splines[0]
     np.testing.assert_allclose(
         [spline(1.0) + fit.constant, spline(1.0, 1), spline(1.0, 2)],
         [-1.0, 2.0, 12.0], rtol=0.0, atol=1e-10,
     )
-    np.testing.assert_array_equal(wells[0][:len(mesh)], interior)
+    np.testing.assert_array_equal(wells[0][:len(mesh)], field.spherical[0])
     np.testing.assert_array_equal(
         wells[0][len(mesh):], fit.constant + spline(meshes[0][len(mesh):])
     )
 
 
-def test_fit_omt_shells_without_interior_knots_recovers_the_hermite_quintic() -> None:
-    constant = -0.3
-    samples = np.array([1.125, 1.5, 1.875, 2.5])
-    x = samples - 1.0
-    values = constant + np.where(x <= 1.0, (-0.5 - x + x**2) * (1.0 - x)**3, 0.0)
-    fit = fit_omt_shells(
-        lattice=6.0 * np.eye(3),
-        centers=np.zeros((1, 3)),
-        hard_radii=np.array([1.0]),
-        potential_radii=np.array([2.0]),
-        shell_knots=(np.array([1.0, 2.0]),),
-        hard_sphere_jets=np.array([[constant - 0.5, 0.5, 5.0]]),
-        interstitial_points=samples[:, None] * np.array([1.0, 0.0, 0.0]),
-        interstitial_values=values,
-        interstitial_weights=np.ones(len(samples)),
-    )
+def test_single_sampling_panel_recovers_a_hermite_quintic() -> None:
+    def tail(r):
+        x = r - 1.0
+        return (-0.5 - x + x**2) * (1.0 - x)**3
 
+    constant = -0.3
+    fit = _one_site_fit(
+        np.array([1.0, 2.0]), np.array([constant - 0.5, 0.5, 5.0]), constant, tail
+    )
     radii = np.linspace(1.0, 2.0, 21)
-    x = radii - 1.0
-    expected = (-0.5 - x + x**2) * (1.0 - x)**3
     np.testing.assert_allclose(fit.constant, constant, rtol=0.0, atol=1e-14)
-    np.testing.assert_allclose(fit.shell_potential(0, radii), expected, rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(fit.shell_potential(0, radii), tail(radii), rtol=0.0, atol=1e-13)
     np.testing.assert_array_equal(fit.shell_potential(0, np.array([0.9, 2.1])), 0.0)
 
 
-def test_weighted_fit_recovers_periodic_overlapping_shells_and_endpoint_jets() -> None:
+def test_off_axis_lens_integrates_the_cubic_solid_harmonic_and_removes_raw_field() -> None:
+    # One [111] neighbour. In its hard sphere the nonspherical target is
+    # t^4 K4 = x^4+y^4+z^4 - 3 t^4/5, in the laboratory frame.
+    axis = np.ones(3) / np.sqrt(3)
+    d = 2.3
+    centers = np.array([np.zeros(3), d * axis])
+    mesh = np.geomspace(0.1, 1.0, 17)
+    knots = np.array([1.0, 1.2, 1.4, 1.6])
+    monopole = RealHarmonic(0, 0)
+    field = RegionalPotentialField(
+        g_vectors=np.array([[0, 0, 0], [1, 1, 1], [-1, -1, -1]]),
+        raw_coefficients=np.array([0.3, 0.14, 0.14], complex),
+        radii=(mesh, mesh),
+        channels=((monopole,), (monopole, RealHarmonic(4, 0), RealHarmonic(4, 4))),
+        mt_coefficients=(
+            np.zeros((1, len(mesh)), complex),
+            np.array([0, 4 * np.sqrt(np.pi) / 15, 4 * np.sqrt(np.pi / 35) / 3])[:, None]
+            * mesh**4,
+        ),
+        angular_basis="real-tesseral-condon-shortley",
+    )
+    moments = project_omt_field(
+        field, 6 * np.eye(3), centers, np.ones(2), (knots, np.ones(1))
+    )
+    # Independent cylindrical integral: raw below the cap and the actual
+    # Cartesian polynomial above it. No Y_lm rotation or Bessel reduction.
+    nodes, weights = np.polynomial.legendre.leggauss(14)
+    phi = 2 * np.pi * np.arange(12) / 12
+    first = np.array([1.0, -1.0, 0.0]) / np.sqrt(2)
+    ring = np.cos(phi[:, None]) * first + np.sin(phi[:, None]) * np.cross(axis, first)
+    basis = radial_basis(knots)
+
+    def integrand(r):
+        cut = min(r, (r**2 + d**2 - 1) / (2 * d))
+        z = -r + (cut + r) * (1 + nodes) / 2
+        raw = 0.3 + 0.28 * np.cos(2 * np.pi * np.sqrt(3) / 6 * z)
+        z = cut + (r - cut) * (1 + nodes[:, None]) / 2
+        xyz = (z - d)[..., None] * axis + np.sqrt(r**2 - z**2)[..., None] * ring
+        solid = (xyz**4).sum(axis=2) - 0.6 * (xyz**2).sum(axis=2)**2
+        axial = (cut + r) * raw + (r - cut) * solid.mean(axis=1)
+        return np.pi * r * basis(r) * (weights @ axial)
+
+    exact, _ = quad_vec(integrand, 1.0, 1.6, points=[1.2, d - 1, 1.4], epsabs=1e-13)
+    np.testing.assert_allclose(moments.shell_moments[0], exact, rtol=0, atol=1e-11)
+    assert not moments.shell_moments[1].size
+
+
+def test_continuous_fit_recovers_periodic_overlapping_shells_and_endpoint_jets() -> None:
     lattice = 6.0 * np.eye(3)
     centers = np.array([[0.0, 0.0, 0.0], [3.7, 0.0, 0.0]])
     hard = np.array([1.0, 1.0])
     outer = np.array([1.6, 1.6])
     knots = (np.array([1.0, 1.2, 1.4, 1.6]), np.array([1.0, 1.25, 1.6]))
     constant = -0.3
-    coefficients = (
-        [-0.5, -0.45, -0.31, -0.35, -0.1, 0.0, 0.0, 0.0],
-        [-0.3, -0.33, -0.29, -0.25, 0.0, 0.0, 0.0],
+    # Independent septic targets in the normalized radial coordinate.
+    x = Polynomial([0.0, 1.0])
+    splines = (
+        (1 - x)**3 * (-0.5 - 0.6*x - 0.3*x**2 + 0.2*x**3 - 0.1*x**4),
+        (1 - x)**3 * (-0.3 - 0.7*x + 0.4*x**2 - 0.3*x**3 + 0.2*x**4),
     )
-    splines = tuple(
-        BSpline(np.r_[np.repeat(nodes[0], 6), nodes[1:-1], np.repeat(nodes[-1], 6)], c, 5)
-        for nodes, c in zip(knots, coefficients, strict=True)
-    )
-    pinned = np.array([[spline(1.0, nu=j) for j in range(3)] for spline in splines])
+    width = outer[0] - hard[0]
+    pinned = np.array([
+        [spline.deriv(j)(0.0) / width**j for j in range(3)] for spline in splines
+    ])
     pinned[:, 0] += constant
 
-    # The first point is inside site 0 and inside site 1's shell. The second
-    # point is in the interstitial overlap, across the periodic boundary.
-    rng = np.random.default_rng(3)
-    points = np.vstack(([[5.2, 0.0, 0.0], [4.85, 0.0, 0.0]], rng.uniform(0.0, 6.0, (1024, 3))))
-    displacements = points[:, None, :] - centers[None, :, :]
-    displacements -= np.rint(displacements / 6.0) * 6.0
-    distances = np.linalg.norm(displacements, axis=2)
-    interstitial = np.all(distances > hard, axis=1)
-    inside = ~interstitial
-    truth = np.full(len(points), constant)
-    for site, spline in enumerate(splines):
-        radii = distances[:, site]
-        shell = (radii >= hard[site]) & (radii <= outer[site])
-        truth[shell] += spline(radii[shell])
+    # Construct the continuous moments independently. The only overlap
+    # is across the periodic face. On a shell the other well contributes
+    # its spherical mean, and V0 is absent in the neighbouring hard ball.
+    d = 2.3
+    shell_moments = []
+    first = constant * (6**3 - 2 * 4 * np.pi / 3)
+    tail_inner_product = 0.0
+    for site, nodes in enumerate(knots):
+        # Antiderivative in x of t v_other(t) dt with t = 1 + width*x.
+        primitive = ((1 + width*x) * splines[1 - site] * width).integ()
+        basis = radial_basis(nodes)
 
-    weights = 1.0 + points[:, 0] / 6.0
-    interstitial_values = truth[interstitial].copy()
-    interstitial_weights = weights[interstitial].copy()
-    interstitial_values[0] += 1.0
-    interstitial_weights[0] = 0.0
+        def integrand(r):
+            low = max(1.0, d - r)
+            integral = primitive(1.0) - primitive((low - 1) / width)
+            fraction = 1 - max(0, 1 - (d - r)**2) / (4 * d * r)
+            own = splines[site]((r - 1) / width)
+            mean = own + constant * fraction + integral / (2 * d * r)
+            return 4 * np.pi * r**2 * np.r_[own * fraction, own * mean, basis(r) * mean]
+
+        cuts = np.r_[nodes, d - knots[1 - site]]
+        values, _ = quad_vec(integrand, 1, 1.6, points=cuts, epsabs=1e-13)
+        first += values[0]
+        tail_inner_product += values[1]
+        shell_moments.append(values[2:])
+    squared = constant * first + tail_inner_product
     fit = fit_omt_shells(
-        lattice=lattice,
-        centers=centers,
-        hard_radii=hard,
-        potential_radii=outer,
-        shell_knots=knots,
-        hard_sphere_jets=pinned,
-        interstitial_points=points[interstitial],
-        interstitial_values=interstitial_values,
-        interstitial_weights=interstitial_weights,
-        sphere_points=points[inside],
-        sphere_residuals=truth[inside] - constant,
-        sphere_weights=weights[inside],
+        lattice=lattice, centers=centers, hard_radii=hard, potential_radii=outer,
+        shell_knots=knots, hard_sphere_jets=pinned,
+        moments=OmtFitMoments(first, squared, tuple(shell_moments)),
     )
 
     assert fit.has_any_shell
     np.testing.assert_allclose(fit.constant, constant, rtol=0.0, atol=1e-11)
-    np.testing.assert_allclose(fit.diagnostics.weighted_rms, 0.0, atol=1e-11)
     np.testing.assert_allclose(fit.diagnostics.maximum_overlap_fraction, 3.2 / 2.3 - 1.0)
-    np.testing.assert_allclose(fit.tail_field(points + lattice[0]), truth, rtol=0.0, atol=1e-11)
+    points = np.array([[5.2, 0.0, 0.0], [4.85, 0.0, 0.0]])
+    expected = constant + splines[1](np.array([0.5, 0.15]) / width)
+    expected[1] += splines[0](0.15 / width)
+    np.testing.assert_allclose(fit.tail_field(points + lattice[0]), expected, rtol=0, atol=1e-11)
     for site, expected in enumerate(splines):
         radii = np.linspace(hard[site], outer[site], 21)
         np.testing.assert_allclose(
-            fit.shell_potential(site, radii), expected(radii), rtol=0.0, atol=1e-11
+            fit.shell_potential(site, radii), expected((radii - 1) / width), rtol=0, atol=1e-11
         )
         fitted = fit.shell_splines[site]
         assert fitted is not None
@@ -233,26 +220,35 @@ def test_weighted_fit_recovers_periodic_overlapping_shells_and_endpoint_jets() -
             )
 
 
-def test_fit_omt_shells_without_shells_returns_the_weighted_interstitial_mean() -> None:
+def test_shell_less_omt_uses_the_same_raw_series_for_mean_and_rms() -> None:
     lattice = 5.0 * np.eye(3)
-    centers = np.array([[2.5, 2.5, 2.5]])
-    values = np.array([-0.1, -0.3, 0.2])
-    weights = np.array([1.0, 2.0, 1.0])
+    centers = np.zeros((1, 3))
+    knots = (np.ones(1),)
+    field = RegionalPotentialField(
+        g_vectors=np.array([[0, 0, 0], [1, 0, 0], [-1, 0, 0]]),
+        raw_coefficients=np.array([0.3, 0.2, 0.2], complex), radii=(np.linspace(0.1, 1, 5),),
+        channels=((RealHarmonic(0, 0),),), mt_coefficients=(np.zeros((1, 5), complex),),
+        angular_basis="complex-condon-shortley",
+    )
     fit = fit_omt_shells(
-        lattice=lattice,
-        centers=centers,
-        hard_radii=np.array([1.0]),
-        potential_radii=np.array([1.0]),
-        shell_knots=(np.array([1.0]),),
-        hard_sphere_jets=np.array([[-0.9, 0.1, 0.3]]),
-        interstitial_points=np.array([[0.1, 0.1, 0.1], [4.0, 0.2, 0.3], [0.5, 4.0, 4.0]]),
-        interstitial_values=values,
-        interstitial_weights=weights,
+        lattice=lattice, centers=centers, hard_radii=np.ones(1), potential_radii=np.ones(1),
+        shell_knots=knots, hard_sphere_jets=np.zeros((1, 3)),
+        moments=project_omt_field(field, lattice, centers, np.ones(1), knots),
     )
     assert not fit.has_any_shell
     assert fit.shell_splines == (None,)
-    np.testing.assert_allclose(fit.constant, np.sum(values * weights) / np.sum(weights))
-    np.testing.assert_array_equal(fit.shell_potential(0, np.array([0.5, 1.0, 1.5])), 0.0)
+    # Subtract the excluded ball by slicing it perpendicular to the wave.
+    z, w = np.polynomial.legendre.leggauss(20)
+    weights = w * np.pi * (1 - z**2)
+    values = 0.3 + 0.4 * np.cos(2 * np.pi * z / 5)
+    volume = 125 - 4 * np.pi / 3
+    mean = (125 * 0.3 - weights @ values) / volume
+    squared = 125 * (0.3**2 + 0.4**2 / 2) - weights @ values**2
+    np.testing.assert_allclose(fit.constant, mean, rtol=0.0, atol=1e-13)
+    np.testing.assert_allclose(
+        fit.diagnostics.weighted_rms, np.sqrt((squared - volume * mean**2) / 125),
+        rtol=0.0, atol=1e-13,
+    )
 
 
 def test_overlap_fraction_uses_the_exact_nearest_periodic_image_formula() -> None:
