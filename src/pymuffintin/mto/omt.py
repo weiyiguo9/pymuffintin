@@ -25,7 +25,7 @@ import numpy as np
 from numpy.typing import NDArray
 from scipy.interpolate import BSpline
 
-from ..tensor import contract, inv, lstsq, solve
+from ..tensor import contract, inv, solve
 from ._radial_spline import shell_left_controls
 from .shell import sphere_images
 
@@ -41,6 +41,10 @@ class OmtFitDiagnostics:
     weighted_rms: float
     maximum_absolute_residual: float
     overlap_fractions: FloatArray
+    free_controls_per_site: tuple[int, ...]
+    smallest_singular_value: float
+    largest_singular_value: float
+    interstitial_mean_anchor: bool
 
     @property
     def maximum_overlap_fraction(self) -> float:
@@ -211,7 +215,9 @@ class OmtShellReference:
     the potential radius ``s_R`` it is a quintic B-spline matching the pinned
     value, slope and curvature at ``a_R`` and zero through second order at
     ``s_R``. Potential spheres may overlap; hard spheres may not. Sites
-    with ``s_R == a_R`` have a single knot and no tail.
+    with ``s_R == a_R`` have a single knot and no tail. ``shell_knots`` retains
+    the supplied quadrature panels; each fitted spline uses a subset of
+    those breakpoints, independently of the radial solver mesh.
     """
 
     lattice: FloatArray
@@ -258,6 +264,38 @@ class OmtShellReference:
         return values
 
 
+def _thin_knots(nodes: FloatArray, free: int) -> FloatArray:
+    """Keep the endpoints and approximately equally spaced candidate indices."""
+    if len(nodes) <= free + 2:
+        return nodes
+    return nodes[np.rint(np.linspace(0, len(nodes) - 1, free + 2)).astype(int)]
+
+
+def _control_map(
+    design: FloatArray, root_weights: FloatArray
+) -> tuple[FloatArray, FloatArray, NDArray[np.bool_]]:
+    """Weighted sample-to-control map, singular values and unsupported controls.
+
+    The absolute row sum bounds amplification of any unit perturbation of
+    the sampled RHS, including one shared background and all overlapping
+    tails. On a uniform knot grid the quintic stencil [1,26,66,26,1]/120
+    transmits the alternating mode with gain 2/15. Allow twice its inverse
+    (sample minus a fitted background), independent of mesh and units.
+    """
+    matrix = design * root_weights[:, None]
+    u, singular, vt = np.linalg.svd(matrix, full_matrices=False)
+    tolerance = max(matrix.shape) * np.finfo(float).eps
+    keep = singular > tolerance * singular[0]
+    rows = vt[keep]
+    transfer = (rows.T / singular[keep]) @ (u[:, keep].T * root_weights)
+    unsupported = np.sum(np.abs(transfer), axis=1) > 15.0
+    if len(rows) < design.shape[1]:
+        # A pseudoinverse can have low gain on an unobserved coefficient.
+        # Reject coordinates with a component outside the row space too.
+        unsupported |= 1.0 - np.sum(rows**2, axis=0) > tolerance
+    return transfer, singular, unsupported
+
+
 def fit_omt_shells(
     *,
     lattice: FloatArray,
@@ -280,9 +318,10 @@ def fit_omt_shells(
     ``V - V_sph`` of points inside hard spheres and compare it with the tails
     of *other* spheres penetrating there, so the whole cell enters with
     volume weights. Rows of ``hard_sphere_jets`` contain the interior spherical
-    value, slope and curvature at each hard radius. The open quintic has
-    one free coefficient per interior knot, including none for a two-point
-    Hermite shell. A site with a single knot contributes no tail.
+    value, slope and curvature at each hard radius. The supplied knots
+    are candidates. Halve the number of free controls on unsupported
+    sites until the joint weighted solve is identifiable and bounded.
+    Two knots give a Hermite shell; one knot contributes no tail.
     """
 
     cell = np.asarray(lattice, dtype=float)
@@ -293,8 +332,6 @@ def fit_omt_shells(
     jets = np.asarray(hard_sphere_jets, dtype=float)
     if not (len(sites) == len(hard) == len(outer) == len(knots)) or jets.shape != (len(sites), 3):
         raise ValueError("each site requires two radii, shell knots and a three-entry jet")
-    knot_vectors = []
-    pinned = []
     for site, site_knots in enumerate(knots):
         if site_knots.ndim != 1 or not len(site_knots) or np.any(np.diff(site_knots) <= 0):
             raise ValueError("shell knots must be a strictly increasing 1D array")
@@ -302,44 +339,78 @@ def fit_omt_shells(
             site_knots[-1] - outer[site]
         ) > 1.0e-12 * max(1.0, outer[site]):
             raise ValueError("shell knots must run from the hard radius to the potential radius")
-        knot_vectors.append(np.pad(site_knots, 5, mode="edge"))
-        pinned.append(
-            shell_left_controls(site_knots, jets[site]) if len(site_knots) > 1 else None
-        )
-    free_counts = tuple(max(len(site_knots) - 2, 0) for site_knots in knots)
-    offsets = np.cumsum((1, *free_counts))
 
     points = [np.asarray(interstitial_points, dtype=float)]
     values = [np.asarray(interstitial_values, dtype=float)]
     weights = [np.asarray(interstitial_weights, dtype=float)]
-    bases = [np.ones(len(values[0]))]
     if sphere_points is not None:
         points.append(np.asarray(sphere_points, dtype=float))
         values.append(np.asarray(sphere_residuals, dtype=float))
         weights.append(np.asarray(sphere_weights, dtype=float))
-        bases.append(np.zeros(len(values[-1])))
-    all_points = np.concatenate(points)
-    rhs = np.concatenate(values).copy()
-    all_weights = np.concatenate(weights)
-    design = np.zeros((len(rhs), int(offsets[-1])))
-    design[:, 0] = np.concatenate(bases)
-    for site, indices, displacements in sphere_images(all_points, cell, sites, hard, outer):
-        distances = np.linalg.norm(displacements, axis=1)
-        # The physical radii and the exponential mesh endpoints can differ
-        # by rounding, even after the shell membership test.
-        distances = np.clip(distances, knots[site][0], knots[site][-1])
-        basis = BSpline.design_matrix(distances, knot_vectors[site], k=5).toarray()
-        # The left controls are pinned minus V0. Accumulate every image,
-        # including repeated indices for overlapping images of one site.
-        np.subtract.at(rhs, indices, basis[:, :3] @ pinned[site])
-        np.subtract.at(design, (indices, 0), basis[:, :3].sum(axis=1))
-        columns = slice(offsets[site], offsets[site + 1])
-        np.add.at(design, (indices, columns), basis[:, 3:-3])
     # Native composite radial rules carry a few end-correction weights of
     # order -1e-17; a weighted least-squares problem needs nonnegative weights.
-    all_weights = np.clip(all_weights, 0.0, None)
+    all_values = np.concatenate(values)
+    all_weights = np.clip(np.concatenate(weights), 0.0, None)
     square_root_weights = np.sqrt(all_weights)
-    coefficients = lstsq(design * square_root_weights[:, None], rhs * square_root_weights)
+    exterior = len(values[0])
+    if not np.any(all_weights[:exterior] > 0):
+        raise ValueError("OMT fitting requires positive interstitial weight")
+
+    # Sphere rows outside all shells contribute only to the residual.
+    # Keep the joint SVD small without changing the least-squares objective.
+    used = np.arange(len(all_values)) < exterior
+    samples = []
+    for site, indices, displacements in sphere_images(
+        np.concatenate(points), cell, sites, hard, outer
+    ):
+        used[indices] = True
+        nodes = knots[site]
+        distances = np.clip(np.linalg.norm(displacements, axis=1), nodes[0], nodes[-1])
+        samples.append((site, indices, distances))
+    compact = np.cumsum(used) - 1
+    targets = all_values[used]
+    root_weights = square_root_weights[used]
+    anchored = False
+    candidates = list(knots)
+    while True:
+        free_counts = tuple(max(len(nodes) - 2, 0) for nodes in candidates)
+        offsets = np.cumsum((1, *free_counts))
+        rhs = targets.copy()
+        design = np.zeros((len(rhs), offsets[-1]))
+        design[:exterior, 0] = 1.0
+        knot_vectors = [np.pad(nodes, 5, mode="edge") for nodes in candidates]
+        pinned = [
+            shell_left_controls(nodes, jet) if len(nodes) > 1 else None
+            for nodes, jet in zip(candidates, jets, strict=True)
+        ]
+        for site, indices, distances in samples:
+            rows = compact[indices]
+            basis = BSpline.design_matrix(distances, knot_vectors[site], k=5).toarray()
+            # The first three controls are pinned minus V0. Repeated images
+            # contribute to the same row, also for the shared constant.
+            np.subtract.at(rhs, rows, basis[:, :3] @ pinned[site])
+            np.subtract.at(design, (rows, 0), basis[:, :3].sum(axis=1))
+            columns = slice(offsets[site], offsets[site + 1])
+            np.add.at(design, (rows, columns), basis[:, 3:-3])
+
+        transfer, singular, unsupported = _control_map(design, root_weights)
+        if not np.any(unsupported):
+            coefficients = transfer @ rhs
+            break
+        if not any(free_counts):
+            # Near a, even the Hermite constant column can vanish. Fit the
+            # background to the interstitial observations alone in that case.
+            anchored = True
+            coefficients = np.array([np.average(values[0], weights=all_weights[:exterior])])
+            singular = np.array([np.linalg.norm(root_weights[:exterior])])
+            break
+        reduce = [
+            i for i in range(len(sites)) if unsupported[offsets[i] : offsets[i + 1]].any()
+        ]
+        # If only the shared constant is unstable, thin all active sites.
+        for i in reduce or range(len(sites)):
+            candidates[i] = _thin_knots(candidates[i], free_counts[i] // 2)
+
     constant = float(coefficients[0])
     splines = []
     for site, left in enumerate(pinned):
@@ -349,7 +420,8 @@ def fit_omt_shells(
         free = coefficients[offsets[site] : offsets[site + 1]]
         controls = np.concatenate((left - constant, free, np.zeros(3)))
         splines.append(BSpline(knot_vectors[site], controls, k=5, extrapolate=False))
-    residual = contract("pi,i->p", design, coefficients) - rhs
+    residual = -all_values
+    residual[used] = contract("pi,i->p", design, coefficients) - rhs
     weighted_residual = residual * square_root_weights
     diagnostics = OmtFitDiagnostics(
         weighted_residual_norm=float(np.linalg.norm(weighted_residual)),
@@ -358,6 +430,10 @@ def fit_omt_shells(
         ),
         maximum_absolute_residual=float(np.max(np.abs(residual))),
         overlap_fractions=overlap_fractions(cell, sites, outer),
+        free_controls_per_site=free_counts,
+        smallest_singular_value=float(singular[-1]),
+        largest_singular_value=float(singular[0]),
+        interstitial_mean_anchor=anchored,
     )
     return OmtShellReference(
         lattice=cell,

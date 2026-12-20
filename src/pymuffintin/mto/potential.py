@@ -435,6 +435,11 @@ def solve_nmto_radials(
     radials = {}
     by_site_l = {}
     continuations = {}
+    if reference is not None:
+        hard_indices = [
+            exponential_mesh_count(mesh[0], increments[site], hard_radii[site]) - 1
+            for site, mesh in enumerate(meshes)
+        ]
     outer_slopes = [
         0.0 if reference is not None and reference.has_shell(site)
         else endpoint_derivatives(mesh, wells[site], right=True)[0]
@@ -448,10 +453,9 @@ def solve_nmto_radials(
         mesh = meshes[site]
         free = None
         if reference is not None:
-            shell_start = len(mesh) - len(reference.shell_knots[site])
             free = free_continuation(
                 l, energies - reference.constant, float(hard_radii[site]),
-                float(reference.potential_radii[site]), mesh[shell_start:], data[:, :6],
+                float(reference.potential_radii[site]), mesh[hard_indices[site] :], data[:, :6],
             )
             continuations[site, l] = free
         else:

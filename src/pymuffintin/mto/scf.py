@@ -815,6 +815,7 @@ def recipe_annotations(scf_input: NmtoScfInput) -> dict[str, str]:
         "nmto.recipe.interstitial_projection": "raw",
         "nmto.recipe.radial_interpolation": "ode-clamped-quintic",
         "nmto.recipe.shell_fit": "c2-quintic" if shells else "none",
+        "nmto.recipe.shell_control_policy": "weighted-svd-gain15" if shells else "none",
         "nmto.recipe.reference_potential": (
             "omt-shells" if omt else "spherical-mt"
         ),

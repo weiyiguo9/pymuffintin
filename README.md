@@ -348,10 +348,42 @@ v_R^{(j)}(a_R) = (V_{\mathrm{sph},R}-V_0)^{(j)}(a_R),\qquad
 v_R^{(j)}(s_R) = 0,\qquad j=0,1,2.
 ```
 
-The remaining controls, one per interior knot, are fitted jointly with
-$V_0$. With no interior knots the tail is the unique quintic Hermite
-polynomial for that constant. The native radial solve and the shell
-quadrature use the same fitted spline. With $s=a$ there is no tail.
+The native shell mesh supplies candidate knots, not a required number
+of fit parameters. `fit_omt_shells` starts with all interior knots and
+fits the free controls jointly with $V_0$, including all overlapping
+images. The weighted design determines which controls are supported,
+without counting floating-point distances as distinct observations.
+For a design $A$ and diagonal row weights $W$, the map from sampled
+right-hand sides to controls is
+
+```math
+T = (W^{1/2} A)^+ W^{1/2}.
+```
+
+A control must be identifiable (no component in the numerical null
+space) and its row of $T$ must have absolute sum at most 15. This limits
+the worst-case amplification of bounded sample errors. The uniform
+quintic knot stencil $(1,26,66,26,1)/120$ attenuates alternating controls
+by $2/15$; the budget allows twice the inverse gain for a sample minus
+a fitted background. Densely sampled radial fits measured peak gains of
+12.46 on 17 knots and 11.79 on 7 knots, both below 15. The policy bounds
+amplification only: on coarse grids the fitted tails still depend on
+which directions the grid samples at each radius, so symmetry-equivalent
+sites can differ.
+
+Each unsupported site loses half its free controls (rounding the count
+down). The fit rebuilds its endpoint constraints on the reduced knots.
+If only the shared constant is unsupported, all sites are thinned.
+With no free controls, the tail is the unique quintic Hermite polynomial
+for the fitted constant. If even this scalar fit has excessive gain, the
+background is the weighted mean of the interstitial observations.
+`OmtFitDiagnostics` records `free_controls_per_site`, the smallest and
+largest singular values of the solved system, and whether this
+`interstitial_mean_anchor` was needed. Checkpoints record
+`nmto.recipe.shell_control_policy` as `weighted-svd-gain15` for active shells.
+
+The native radial solve and the shell quadrature sample the same fitted
+spline on the original mesh and panels. With $s=a$ there is no tail.
 Requested potential radii are rounded up to the
 next native exponential-mesh point so the tail knots are mesh points:
 
