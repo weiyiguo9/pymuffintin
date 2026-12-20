@@ -56,17 +56,3 @@ def clamped_radial_spline(
         bc_type=([(1, left[..., 0]), (2, left[..., 1])],
                  [(1, right[..., 0]), (2, right[..., 1])]),
     )
-
-
-def shell_left_controls(knots: FloatArray, jet: FloatArray) -> FloatArray:
-    """Eliminate the first three controls of an open quintic at V0 = 0.
-
-    Subtracting V0 translates all three equally. The last three controls
-    are zero; only the controls in between enter the least-squares solve.
-    """
-    value, slope, curvature = jet
-    h1 = knots[1] - knots[0]
-    h2 = knots[min(2, len(knots) - 1)] - knots[0]
-    second = value + h1 * slope / 5.0
-    third = second + h2 * (slope + h1 * curvature / 4.0) / 5.0
-    return np.array([value, second, third])

@@ -1,50 +1,64 @@
-"""Periodic overlapping-muffin-tin (OMT) potential fitting.
+"""Continuous periodic overlapping-muffin-tin (OMT) potential fitting.
 
-OMT abbreviates *overlapping* muffin-tin, Andersen's OMTA: spherical
-potential wells that are allowed to overlap, superposed on a constant.  The
-least-squares construction below is one way to determine such a potential;
-it is not what the acronym stands for, and earlier versions of this
-docstring said "optimized" by mistake.
-
-The represented scalar field is
-
-``g + sum_R f_R(|r-R|)``,
-
-where ``g`` is a fitted constant. Each well is pinned inside its hard sphere
-and has a quintic tail matching through the second derivative at both
-shell boundaries. Cartesian lengths are in Bohr and potentials in Hartree.
+The reference is a constant plus superposed radial wells. Each site's own
+well is pinned inside its hard sphere and has a fixed-degree tail matching through
+the second derivative at both shell boundaries. Lengths are in bohr and
+potentials in Hartree.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from itertools import product
-from typing import Sequence, TypeAlias
+from math import comb
+from typing import Iterator, Sequence, TypeAlias
 
 import numpy as np
+from numpy.polynomial.legendre import leggauss
 from numpy.typing import NDArray
 from scipy.interpolate import BSpline
 
-from ..tensor import contract, inv, solve
-from ._radial_spline import shell_left_controls
+from ..tensor import contract, eigh, inv, solve
 from .shell import sphere_images
 
 
+# One global model choice: do not tie regularity to radial sampling.
+SHELL_FREE_MODES = 2
+SHELL_DEGREE = 5 + SHELL_FREE_MODES
+
 FloatArray: TypeAlias = NDArray[np.float64]
+_GaussRule: TypeAlias = tuple[FloatArray, FloatArray]
+
+
+@dataclass(frozen=True)
+class OmtFitMoments:
+    """Volume moments of the interstitial field and hard-sphere residual.
+
+    ``interstitial_integral`` integrates the raw field outside hard balls.
+    ``target_norm_squared`` integrates its square there plus the squared
+    nonspherical field inside the balls. ``shell_moments`` project this
+    piecewise target onto H0, H1, H2 and the free bubbles, in that order.
+    An inactive site has an empty array.
+    """
+
+    interstitial_integral: float
+    target_norm_squared: float
+    shell_moments: tuple[FloatArray, ...]
 
 
 @dataclass(frozen=True)
 class OmtFitDiagnostics:
-    """Residual and geometric diagnostics for one OMT fit."""
+    """Continuous residual, overlap and scaled Gram spectrum for one fit.
+
+    Squared residuals that are negative only within the cancellation bound
+    report zero; this does not resolve a residual below that bound.
+    """
 
     weighted_residual_norm: float
     weighted_rms: float
-    maximum_absolute_residual: float
     overlap_fractions: FloatArray
-    free_controls_per_site: tuple[int, ...]
-    smallest_singular_value: float
-    largest_singular_value: float
-    interstitial_mean_anchor: bool
+    smallest_scaled_eigenvalue: float
+    largest_scaled_eigenvalue: float
 
     @property
     def maximum_overlap_fraction(self) -> float:
@@ -205,6 +219,66 @@ def nearest_neighbor_distance(lattice: FloatArray, centers: FloatArray) -> float
     return best
 
 
+def overlapping_images(
+    lattice: FloatArray,
+    centers: FloatArray,
+    site: int,
+    radius: float,
+    other_radii: FloatArray,
+) -> Iterator[tuple[int, FloatArray]]:
+    """Yield displacements from a home site to all intersecting images."""
+
+    inverse = inv(lattice)
+    inverse_lengths = np.linalg.norm(inverse, axis=0)
+    for other, other_radius in enumerate(other_radii):
+        reach = radius + other_radius
+        delta = centers[other] - centers[site]
+        fractional = delta @ inverse
+        bounds = reach * inverse_lengths
+        lower = np.ceil(-bounds - fractional).astype(int)
+        upper = np.floor(bounds - fractional).astype(int)
+        for shift in product(*(range(lo, hi + 1) for lo, hi in zip(lower, upper, strict=True))):
+            if other == site and shift == (0, 0, 0):
+                continue
+            displacement = delta + np.asarray(shift) @ lattice
+            distance_squared = displacement @ displacement
+            if distance_squared == 0.0:
+                raise ValueError(f"OMT sites {site} and {other} share a periodic center")
+            if distance_squared < reach**2:
+                yield other, displacement
+
+
+def _bernstein_columns() -> FloatArray:
+    """Hermite lift and free bubbles in a common Bernstein basis on [0,1]."""
+
+    def product_column(p: int, q: int) -> FloatArray:
+        # Degree elevate x^p (1-x)^q by multiplying by (x + (1-x))^(d-p-q).
+        column = np.zeros(SHELL_DEGREE + 1)
+        degree = SHELL_DEGREE - p - q
+        for i in range(degree + 1):
+            column[p + i] = comb(degree, i) / comb(SHELL_DEGREE, p + i)
+        return column
+
+    a, b, c = (product_column(i, 3) for i in range(3))
+    columns = [a + 3 * b + 6 * c, b + 3 * c, 0.5 * c]
+    for k in range(SHELL_FREE_MODES):
+        # x^3 (1-x)^3 [x - (1-x)]^k.
+        columns.append(sum(
+            (-1)**(k - i) * comb(k, i) * product_column(3 + i, 3 + k - i)
+            for i in range(k + 1)
+        ))
+    return np.column_stack(columns)
+
+
+_SHELL_COLUMNS = _bernstein_columns()
+
+
+def radial_basis(knots: FloatArray) -> BSpline:
+    """Whole-shell H0, H1, H2 and bubble functions, independent of mesh density."""
+    endpoints = np.repeat(knots[[0, -1]], SHELL_DEGREE + 1)
+    return BSpline(endpoints, _SHELL_COLUMNS, SHELL_DEGREE, extrapolate=False)
+
+
 @dataclass(frozen=True)
 class OmtShellReference:
     """An overlapping-muffin-tin reference with pinned interiors and fitted shells.
@@ -212,12 +286,11 @@ class OmtShellReference:
     The reference potential is ``constant + sum_R v_R(|r-R|)``.  Inside its
     hard sphere ``a_R`` every well is pinned to the exact spherical average
     of the full potential, ``v_R = V_sph,R - constant``; between ``a_R`` and
-    the potential radius ``s_R`` it is a quintic B-spline matching the pinned
+    the potential radius ``s_R`` it is one polynomial matching the pinned
     value, slope and curvature at ``a_R`` and zero through second order at
     ``s_R``. Potential spheres may overlap; hard spheres may not. Sites
-    with ``s_R == a_R`` have a single knot and no tail. ``shell_knots`` retains
-    the supplied quadrature panels; each fitted spline uses a subset of
-    those breakpoints, independently of the radial solver mesh.
+    with ``s_R == a_R`` have a single knot and no tail. The native ``shell_knots``
+    are sampling and matrix integration panels, not fit breakpoints.
     """
 
     lattice: FloatArray
@@ -264,36 +337,104 @@ class OmtShellReference:
         return values
 
 
-def _thin_knots(nodes: FloatArray, free: int) -> FloatArray:
-    """Keep the endpoints and approximately equally spaced candidate indices."""
-    if len(nodes) <= free + 2:
-        return nodes
-    return nodes[np.rint(np.linspace(0, len(nodes) - 1, free + 2)).astype(int)]
+@dataclass(frozen=True)
+class _Panel:
+    lower: float
+    upper: float
+    controls: slice
+    basis: BSpline
 
 
-def _control_map(
-    design: FloatArray, root_weights: FloatArray
-) -> tuple[FloatArray, FloatArray, NDArray[np.bool_]]:
-    """Weighted sample-to-control map, singular values and unsupported controls.
+def _mapped_gauss(
+    lower: float | FloatArray, upper: float | FloatArray, rule: _GaussRule,
+) -> tuple[FloatArray, FloatArray]:
+    nodes, weights = rule
+    span = (np.asarray(upper) - lower)[..., None]
+    return (
+        np.asarray(lower)[..., None] + span * (0.5 * (nodes + 1.0)),
+        span * (0.5 * weights),
+    )
 
-    The absolute row sum bounds amplification of any unit perturbation of
-    the sampled RHS, including one shared background and all overlapping
-    tails. On a uniform knot grid the quintic stencil [1,26,66,26,1]/120
-    transmits the alternating mode with gain 2/15. Allow twice its inverse
-    (sample minus a fitted background), independent of mesh and units.
-    """
-    matrix = design * root_weights[:, None]
-    u, singular, vt = np.linalg.svd(matrix, full_matrices=False)
-    tolerance = max(matrix.shape) * np.finfo(float).eps
-    keep = singular > tolerance * singular[0]
-    rows = vt[keep]
-    transfer = (rows.T / singular[keep]) @ (u[:, keep].T * root_weights)
-    unsupported = np.sum(np.abs(transfer), axis=1) > 15.0
-    if len(rows) < design.shape[1]:
-        # A pseudoinverse can have low gain on an unobserved coefficient.
-        # Reject coordinates with a component outside the row space too.
-        unsupported |= 1.0 - np.sum(rows**2, axis=0) > tolerance
-    return transfer, singular, unsupported
+
+def _lens_block(
+    left: _Panel,
+    right_lower: float,
+    right_upper: float,
+    right_basis: BSpline | None,
+    distance: float,
+    outer_rule: _GaussRule,
+    inner_rule: _GaussRule,
+) -> FloatArray | None:
+    """Integrate a pair of radial panels; a missing right basis is the unit ball."""
+
+    d, u, v = distance, right_lower, right_upper
+    lower = max(left.lower, d - v, u - d)
+    upper = min(left.upper, d + v)
+    if lower >= upper:
+        return None
+
+    # Split where the affine bounds on t change, including at r = d.
+    cuts = (d, abs(d - u), d + u, abs(d - v), d + v)
+    edges = np.array([lower, *sorted({x for x in cuts if lower < x < upper}), upper])
+    r, wr = _mapped_gauss(edges[:-1], edges[1:], outer_rule)
+    r, wr = r.ravel(), wr.ravel()
+    t, wt = _mapped_gauss(np.maximum(u, np.abs(d - r)), np.minimum(v, d + r), inner_rule)
+    inner = (
+        np.sum(wt * t, axis=1, keepdims=True) if right_basis is None
+        else contract("rt,rtj->rj", wt * t, right_basis(t))
+    )
+    return contract("ri,r,rj->ij", left.basis(r), (2 * np.pi / d) * wr * r, inner)
+
+
+def _shell_geometry(
+    lattice: FloatArray,
+    centers: FloatArray,
+    hard: FloatArray,
+    panels: Sequence[_Panel | None],
+    size: int,
+    quadrature_scale: int,
+) -> tuple[FloatArray, FloatArray]:
+    """Integrate all periodic basis products and their interstitial moments."""
+    # For degree d, the inner and outer bipolar degrees are d+1 and 2d+3.
+    outer_rule = leggauss((SHELL_DEGREE + 2) * quadrature_scale)
+    inner_rule = leggauss(((SHELL_DEGREE + 3) // 2) * quadrature_scale)
+    mass = np.zeros((size, size))
+    indicator = np.zeros(size)
+    reach = np.array([
+        max(radius, panel.upper) if panel is not None else radius
+        for radius, panel in zip(hard, panels, strict=True)
+    ])
+    for site, home in enumerate(panels):
+        if home is None:
+            continue
+        indices = home.controls
+        r, wr = _mapped_gauss(home.lower, home.upper, outer_rule)
+        basis_values = home.basis(r)
+        weight = 4 * np.pi * wr * r**2
+        mass[indices, indices] = contract("ri,r,rj->ij", basis_values, weight, basis_values)
+        indicator[indices] = weight @ basis_values
+        upper = min(home.upper, hard[site])
+        if home.lower < upper:
+            r, wr = _mapped_gauss(home.lower, upper, outer_rule)
+            indicator[indices] -= (4 * np.pi * wr * r**2) @ home.basis(r)
+        for other, displacement in overlapping_images(lattice, centers, site, home.upper, reach):
+            distance = float(np.linalg.norm(displacement))
+            block = _lens_block(home, 0.0, hard[other], None, distance, outer_rule, inner_rule)
+            if block is not None:
+                indicator[indices] -= block[:, 0]
+            right = panels[other]
+            if other < site or right is None:
+                continue
+            block = _lens_block(
+                home, right.lower, right.upper, right.basis, distance, outer_rule, inner_rule,
+            )
+            if block is not None:
+                mass[indices, right.controls] += block
+                if other != site:
+                    mass[right.controls, indices] += block.T
+
+    # Nonzero self images contribute both translations, without halving their sum.
+    return 0.5 * (mass + mass.T), indicator
 
 
 def fit_omt_shells(
@@ -304,24 +445,15 @@ def fit_omt_shells(
     potential_radii: FloatArray,
     shell_knots: Sequence[FloatArray],
     hard_sphere_jets: FloatArray,
-    interstitial_points: FloatArray,
-    interstitial_values: FloatArray,
-    interstitial_weights: FloatArray,
-    sphere_points: FloatArray | None = None,
-    sphere_residuals: FloatArray | None = None,
-    sphere_weights: FloatArray | None = None,
+    moments: OmtFitMoments,
+    quadrature_scale: int = 1,
 ) -> OmtShellReference:
-    """Fit the constant and the shell tails by weighted least squares.
+    """Fit the constant and all free controls to continuous volume moments.
 
-    Interstitial rows compare the full potential with
-    ``constant + sum tails``.  Optional sphere rows carry the residual
-    ``V - V_sph`` of points inside hard spheres and compare it with the tails
-    of *other* spheres penetrating there, so the whole cell enters with
-    volume weights. Rows of ``hard_sphere_jets`` contain the interior spherical
-    value, slope and curvature at each hard radius. The supplied knots
-    are candidates. Halve the number of free controls on unsupported
-    sites until the joint weighted solve is identifiable and bounded.
-    Two knots give a Hermite shell; one knot contributes no tail.
+    Each hard-sphere jet gives the spherical value, slope and curvature at
+    the inner endpoint. The outer endpoint has a zero jet. An active shell
+    has the same two free modes regardless of its native panel count.
+    A single knot contributes no tail.
     """
 
     cell = np.asarray(lattice, dtype=float)
@@ -333,107 +465,102 @@ def fit_omt_shells(
     if not (len(sites) == len(hard) == len(outer) == len(knots)) or jets.shape != (len(sites), 3):
         raise ValueError("each site requires two radii, shell knots and a three-entry jet")
     for site, site_knots in enumerate(knots):
-        if site_knots.ndim != 1 or not len(site_knots) or np.any(np.diff(site_knots) <= 0):
+        if (
+            site_knots.ndim != 1 or not len(site_knots)
+            or not np.isfinite(site_knots).all() or np.any(np.diff(site_knots) <= 0)
+        ):
             raise ValueError("shell knots must be a strictly increasing 1D array")
         if abs(site_knots[0] - hard[site]) > 1.0e-12 * max(1.0, hard[site]) or abs(
             site_knots[-1] - outer[site]
         ) > 1.0e-12 * max(1.0, outer[site]):
             raise ValueError("shell knots must run from the hard radius to the potential radius")
-
-    points = [np.asarray(interstitial_points, dtype=float)]
-    values = [np.asarray(interstitial_values, dtype=float)]
-    weights = [np.asarray(interstitial_weights, dtype=float)]
-    if sphere_points is not None:
-        points.append(np.asarray(sphere_points, dtype=float))
-        values.append(np.asarray(sphere_residuals, dtype=float))
-        weights.append(np.asarray(sphere_weights, dtype=float))
-    # Native composite radial rules carry a few end-correction weights of
-    # order -1e-17; a weighted least-squares problem needs nonnegative weights.
-    all_values = np.concatenate(values)
-    all_weights = np.clip(np.concatenate(weights), 0.0, None)
-    square_root_weights = np.sqrt(all_weights)
-    exterior = len(values[0])
-    if not np.any(all_weights[:exterior] > 0):
-        raise ValueError("OMT fitting requires positive interstitial weight")
-
-    # Sphere rows outside all shells contribute only to the residual.
-    # Keep the joint SVD small without changing the least-squares objective.
-    used = np.arange(len(all_values)) < exterior
-    samples = []
-    for site, indices, displacements in sphere_images(
-        np.concatenate(points), cell, sites, hard, outer
+    counts = tuple(_SHELL_COLUMNS.shape[1] if len(nodes) > 1 else 0 for nodes in knots)
+    if len(moments.shell_moments) != len(counts) or any(
+        np.shape(values) != (count,)
+        for values, count in zip(moments.shell_moments, counts, strict=True)
     ):
-        used[indices] = True
-        nodes = knots[site]
-        distances = np.clip(np.linalg.norm(displacements, axis=1), nodes[0], nodes[-1])
-        samples.append((site, indices, distances))
-    compact = np.cumsum(used) - 1
-    targets = all_values[used]
-    root_weights = square_root_weights[used]
-    anchored = False
-    candidates = list(knots)
-    while True:
-        free_counts = tuple(max(len(nodes) - 2, 0) for nodes in candidates)
-        offsets = np.cumsum((1, *free_counts))
-        rhs = targets.copy()
-        design = np.zeros((len(rhs), offsets[-1]))
-        design[:exterior, 0] = 1.0
-        knot_vectors = [np.pad(nodes, 5, mode="edge") for nodes in candidates]
-        pinned = [
-            shell_left_controls(nodes, jet) if len(nodes) > 1 else None
-            for nodes, jet in zip(candidates, jets, strict=True)
-        ]
-        for site, indices, distances in samples:
-            rows = compact[indices]
-            basis = BSpline.design_matrix(distances, knot_vectors[site], k=5).toarray()
-            # The first three controls are pinned minus V0. Repeated images
-            # contribute to the same row, also for the shared constant.
-            np.subtract.at(rhs, rows, basis[:, :3] @ pinned[site])
-            np.subtract.at(design, (rows, 0), basis[:, :3].sum(axis=1))
-            columns = slice(offsets[site], offsets[site + 1])
-            np.add.at(design, (rows, columns), basis[:, 3:-3])
+        raise ValueError("OMT shell moments must contain one value per radial basis function")
 
-        transfer, singular, unsupported = _control_map(design, root_weights)
-        if not np.any(unsupported):
-            coefficients = transfer @ rhs
-            break
-        if not any(free_counts):
-            # Near a, even the Hermite constant column can vanish. Fit the
-            # background to the interstitial observations alone in that case.
-            anchored = True
-            coefficients = np.array([np.average(values[0], weights=all_weights[:exterior])])
-            singular = np.array([np.linalg.norm(root_weights[:exterior])])
-            break
-        reduce = [
-            i for i in range(len(sites)) if unsupported[offsets[i] : offsets[i + 1]].any()
-        ]
-        # If only the shared constant is unstable, thin all active sites.
-        for i in reduce or range(len(sites)):
-            candidates[i] = _thin_knots(candidates[i], free_counts[i] // 2)
+    volume = abs(np.linalg.det(cell))
+    interstitial_volume = volume - (4 * np.pi / 3) * np.sum(hard**3)
+    if not interstitial_volume > 0.0:
+        raise ValueError("OMT fitting requires positive interstitial volume")
+    overlaps = overlap_fractions(cell, sites, outer)
+    if not np.isfinite(overlaps).all():
+        raise ValueError("OMT sphere overlaps are not finite; check the periodic centers and radii")
+
+    # Only the endpoint data and global trial policy determine the
+    # constrained space. Geometry and field projection see the same columns.
+    panels: list[_Panel | None] = []
+    size = sum(counts)
+    lift = np.zeros(size)
+    background = np.zeros(size)
+    free_mask = np.zeros(size, dtype=bool)
+    target = np.concatenate(moments.shell_moments)
+    start = 0
+    for nodes, jet, count in zip(knots, jets, counts, strict=True):
+        if not count:
+            panels.append(None)
+            continue
+        stop = start + count
+        panel = _Panel(nodes[0], nodes[-1], slice(start, stop), radial_basis(nodes))
+        panels.append(panel)
+        width = panel.upper - panel.lower
+        lift[start : start + 3] = jet * [1.0, width, width**2]
+        background[start] = 1.0  # V0 multiplies I minus the sum of the H0 lifts.
+        free_mask[start + 3 : stop] = True
+        start = stop
+
+    mass, indicator = _shell_geometry(cell, sites, hard, panels, size, quadrature_scale)
+    free = np.flatnonzero(free_mask)
+    mass_lift = mass @ lift
+    coupling = indicator - mass @ background
+    gram = np.empty((len(free) + 1, len(free) + 1))
+    gram[0, 0] = interstitial_volume - (indicator + coupling) @ background
+    gram[0, 1:] = gram[1:, 0] = coupling[free]
+    gram[1:, 1:] = mass[np.ix_(free, free)]
+    rhs = np.empty(len(gram))
+    rhs[0] = moments.interstitial_integral - background @ target - coupling @ lift
+    rhs[1:] = (target - mass_lift)[free]
+
+    diagonal = np.diag(gram)
+    if not np.isfinite(gram).all() or np.any(diagonal <= 0.0):
+        raise ValueError(f"invalid OMT Gram of size {len(gram)}; diagonal={diagonal}")
+    if not np.isfinite(rhs).all():
+        raise ValueError("OMT right-hand side is not finite")
+    scales = np.sqrt(diagonal)
+    scaled = gram / (scales[:, None] * scales[None, :])
+    eigenvalues, _ = eigh(scaled)
+    eps = np.finfo(float).eps
+    if not np.isfinite(eigenvalues).all() or eigenvalues[0] <= len(gram) * eps * eigenvalues[-1]:
+        raise ValueError(f"singular scaled OMT Gram of size {len(gram)}; spectrum={eigenvalues}")
+    coefficients = solve(scaled, rhs / scales) / scales
 
     constant = float(coefficients[0])
-    splines = []
-    for site, left in enumerate(pinned):
-        if left is None:
-            splines.append(None)
-            continue
-        free = coefficients[offsets[site] : offsets[site + 1]]
-        controls = np.concatenate((left - constant, free, np.zeros(3)))
-        splines.append(BSpline(knot_vectors[site], controls, k=5, extrapolate=False))
-    residual = -all_values
-    residual[used] = contract("pi,i->p", design, coefficients) - rhs
-    weighted_residual = residual * square_root_weights
+    controls = lift - constant * background
+    controls[free] = coefficients[1:]
+    splines = tuple(
+        None if panel is None else BSpline(
+            panel.basis.t, panel.basis.c @ controls[panel.controls],
+            panel.basis.k, extrapolate=False,
+        )
+        for panel in panels
+    )
+    terms = np.array([
+        moments.target_norm_squared, -2 * (lift @ target), lift @ mass_lift,
+        -2 * (coefficients @ rhs), coefficients @ (gram @ coefficients),
+    ])
+    residual_squared = float(np.sum(terms))
+    cancellation_bound = 8 * max(1, len(lift)) * eps * np.sum(np.abs(terms))
+    if not np.isfinite(residual_squared) or residual_squared < -cancellation_bound:
+        raise ValueError(f"invalid OMT squared residual {residual_squared}; terms={terms}")
+    residual_squared = max(0.0, residual_squared)
     diagnostics = OmtFitDiagnostics(
-        weighted_residual_norm=float(np.linalg.norm(weighted_residual)),
-        weighted_rms=float(
-            np.sqrt(np.sum(weighted_residual * weighted_residual) / np.sum(all_weights))
-        ),
-        maximum_absolute_residual=float(np.max(np.abs(residual))),
-        overlap_fractions=overlap_fractions(cell, sites, outer),
-        free_controls_per_site=free_counts,
-        smallest_singular_value=float(singular[-1]),
-        largest_singular_value=float(singular[0]),
-        interstitial_mean_anchor=anchored,
+        weighted_residual_norm=float(np.sqrt(residual_squared)),
+        weighted_rms=float(np.sqrt(residual_squared / volume)),
+        overlap_fractions=overlaps,
+        smallest_scaled_eigenvalue=float(eigenvalues[0]),
+        largest_scaled_eigenvalue=float(eigenvalues[-1]),
     )
     return OmtShellReference(
         lattice=cell,
@@ -441,7 +568,7 @@ def fit_omt_shells(
         hard_radii=hard,
         potential_radii=outer,
         shell_knots=knots,
-        shell_splines=tuple(splines),
+        shell_splines=splines,
         constant=constant,
         diagnostics=diagnostics,
     )

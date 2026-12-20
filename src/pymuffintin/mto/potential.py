@@ -11,9 +11,10 @@ import numpy as np
 from ..contracts import FloatArray
 from ._radial_spline import endpoint_derivatives, radial_ode_derivatives
 from .density import ScalarRadialSamples
-from .full_potential import PotentialSamples, sample_potential_fields
+from .full_potential import PotentialSamples, RegionalPotentialField, sample_potential_fields
 from .kink import BoundaryJets
 from .omt import OmtShellReference, fit_omt_shells
+from .omt_projection import project_omt_field
 from .parallel import NmtoParallel, PhaseTiming, record_duration, timed_phase
 from .shell import continuation_jets, exponential_mesh, exponential_mesh_count, free_continuation
 from .usw import RealHarmonic
@@ -327,15 +328,18 @@ def interstitial_reference_constant(
 
 def fit_omt_radial_wells(
     lattice: FloatArray,
+    centers: FloatArray,
     hard_radii: FloatArray,
     potential_radii: FloatArray,
     increments: FloatArray,
-    samples: PotentialSamples,
+    field: RegionalPotentialField,
+    *,
+    quadrature_scale: int = 1,
 ) -> tuple[OmtShellReference, list[FloatArray], list[FloatArray]]:
-    """Fit the tails to sampled fields and extend the pinned radial potentials."""
+    """Project the continuous field and extend the pinned radial potentials."""
     meshes = []
     knots = []
-    for site, radii in enumerate(samples.radii):
+    for site, radii in enumerate(field.radii):
         first, increment = float(radii[0]), float(increments[site])
         count = len(radii)
         hard, outer = float(hard_radii[site]), float(potential_radii[site])
@@ -351,33 +355,29 @@ def fit_omt_radial_wells(
         meshes.append(mesh)
         knots.append(mesh[count - 1 :])
 
-    sites = range(len(meshes))
+    spherical = field.spherical
+    moments = project_omt_field(
+        field, lattice, centers, hard_radii, knots, quadrature_scale=quadrature_scale
+    )
     reference = fit_omt_shells(
         lattice=lattice,
-        centers=samples.site_centers,
+        centers=centers,
         hard_radii=hard_radii,
         potential_radii=potential_radii,
         shell_knots=knots,
         hard_sphere_jets=np.array([
             [values[-1], *endpoint_derivatives(radii, values, right=True)]
-            for radii, values in zip(samples.radii, samples.spherical, strict=True)
+            for radii, values in zip(field.radii, spherical, strict=True)
         ]),
-        interstitial_points=samples.interstitial_points,
-        interstitial_values=samples.interstitial_values,
-        interstitial_weights=np.full(len(samples.interstitial_values), samples.volume_weight),
-        sphere_points=np.concatenate([samples.sphere_points(site) for site in sites]),
-        sphere_residuals=np.concatenate([
-            (samples.full_potential[site] - samples.spherical[site][:, None]).reshape(-1)
-            for site in sites
-        ]),
-        sphere_weights=np.concatenate([samples.sphere_weights(site) for site in sites]),
+        moments=moments,
+        quadrature_scale=quadrature_scale,
     )
     wells = [
         np.concatenate((
             interior,
             reference.constant + reference.shell_potential(site, knots[site][1:]),
         ))
-        for site, interior in enumerate(samples.spherical)
+        for site, interior in enumerate(spherical)
     ]
     return reference, meshes, wells
 
@@ -531,11 +531,11 @@ def sample_nmto_radials(
                 increments = np.asarray(exported["mt_mesh_increment"], dtype=np.float64)
                 if omt_radii is None:
                     constant = interstitial_reference_constant(exported, lattice, hard_radii)
-                    meshes = samples.radii
-                    wells = samples.spherical
+                    meshes = samples.field.radii
+                    wells = samples.field.spherical
                 else:
                     reference, meshes, wells = fit_omt_radial_wells(
-                        lattice, hard_radii, omt_radii, increments, samples
+                        lattice, samples.site_centers, hard_radii, omt_radii, increments, samples.field
                     )
                     constant = reference.constant
                 if parallel is not None:

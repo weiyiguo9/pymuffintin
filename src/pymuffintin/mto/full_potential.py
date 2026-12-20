@@ -39,13 +39,70 @@ _QUADRATURE_BLOCK_SIZE = 8192
 
 
 @dataclass(frozen=True)
+class RegionalPotentialField:
+    """Uncontracted scalar coefficients shared by the fit and matrix sampler."""
+
+    g_vectors: NDArray[np.int64]
+    raw_coefficients: ComplexArray
+    radii: tuple[FloatArray, ...]
+    channels: tuple[tuple[RealHarmonic, ...], ...]
+    mt_coefficients: tuple[ComplexArray, ...]
+    angular_basis: str
+
+    @classmethod
+    def from_export(cls, exported: Mapping[str, object]) -> RegionalPotentialField:
+        if exported.get("raw_components_version") != 1:
+            raise ValueError(
+                "NMTO requires libmuffintin RegionalPotential.export_interstitial() "
+                "with raw_components_version = 1"
+            )
+        offsets = np.asarray(exported["mt_mesh_offsets"], dtype=np.int64)
+        radii = np.split(np.asarray(exported["mt_mesh_radii"], dtype=float), offsets[1:-1])
+        labels = np.asarray(exported["mt_channel_labels"], dtype=np.int64)
+        samples = np.asarray(exported["mt_sample_offsets"], dtype=np.int64)
+        components = np.asarray(exported["mt_components"], dtype=np.complex128)
+        rows = np.split(components[0], samples[1:-1])
+        channels = []
+        coefficients = []
+        for site in range(len(radii)):
+            indices = np.flatnonzero(labels[:, 0] == site)
+            channels.append(tuple(
+                RealHarmonic(int(labels[i, 1]), int(labels[i, 2])) for i in indices
+            ))
+            coefficients.append(np.stack([rows[i] for i in indices]))
+        return cls(
+            np.asarray(exported["g_vectors"], dtype=np.int64),
+            np.asarray(exported["raw_components"], dtype=np.complex128)[0],
+            tuple(radii), tuple(channels), tuple(coefficients), str(exported["angular_basis"]),
+        )
+
+    @property
+    def spherical(self) -> tuple[FloatArray, ...]:
+        """Physical monopoles in the native radial solver's normalization."""
+        return tuple(
+            _real_potential(values[channels.index(RealHarmonic(0, 0))], f"site {site} monopole")
+            / np.sqrt(4.0 * pi)
+            for site, (channels, values) in enumerate(
+                zip(self.channels, self.mt_coefficients, strict=True)
+            )
+        )
+
+    def harmonics(self, site: int, directions: FloatArray) -> ComplexArray | FloatArray:
+        if self.angular_basis == "complex-condon-shortley":
+            return complex_spherical_harmonics(directions, self.channels[site])
+        if self.angular_basis == "real-tesseral-condon-shortley":
+            return real_spherical_harmonics(directions, self.channels[site])
+        raise ValueError(f"unsupported potential angular basis {self.angular_basis!r}")
+
+
+@dataclass(frozen=True)
 class PotentialSamples:
     """Raw full-potential samples on the fixed spatial quadrature of one iteration.
 
     ``interstitial_points`` lie outside every hard sphere on the
     field-compatible half-shifted uniform grid and share ``volume_weight``.
     Per site, ``full_potential[site]`` has shape ``(n_radial, n_direction)``
-    on ``radii[site]`` times ``directions``, ``spherical[site]`` is its
+    on ``field.radii[site]`` times ``directions``, ``field.spherical[site]`` is its
     monopole part, and ``radial_weights[site]`` are native ``dr`` weights
     times ``r**2``.  Sphere quadrature points are ordered radial-major.
     """
@@ -58,15 +115,14 @@ class PotentialSamples:
     active_angular: FloatArray
     active_gradients: FloatArray
     site_centers: FloatArray
-    radii: tuple[FloatArray, ...]
+    field: RegionalPotentialField
     radial_weights: tuple[FloatArray, ...]
     full_potential: tuple[FloatArray, ...]
-    spherical: tuple[FloatArray, ...]
 
     def sphere_points(self, site: int) -> FloatArray:
         return (
             self.site_centers[site]
-            + self.radii[site][:, None, None] * self.directions[None, :, :]
+            + self.field.radii[site][:, None, None] * self.directions[None, :, :]
         ).reshape(-1, 3)
 
     def sphere_weights(self, site: int) -> FloatArray:
@@ -83,19 +139,14 @@ def sample_potential_fields(
 ) -> PotentialSamples:
     """Reconstruct the unmasked field outside hard spheres and the MT field inside."""
 
-    if potential_export.get("raw_components_version") != 1:
-        raise ValueError(
-            "NMTO requires libmuffintin RegionalPotential.export_interstitial() "
-            "with raw_components_version = 1"
-        )
-    vectors = np.asarray(potential_export["g_vectors"], dtype=np.int64)
-    components = np.asarray(potential_export["raw_components"], dtype=np.complex128)
+    field = RegionalPotentialField.from_export(potential_export)
+    vectors = field.g_vectors
     counts, fractional = uniform_grid(vectors)
     points = fractional @ direct_lattice
     fourier_grid = np.zeros(tuple(counts), dtype=np.complex128)
     indices = tuple((vectors % counts).T)
     half_grid_phase = np.exp(1j * pi * np.sum(vectors / counts, axis=1))
-    fourier_grid[indices] = components[0] * half_grid_phase
+    fourier_grid[indices] = field.raw_coefficients * half_grid_phase
     full_interstitial = _real_potential(
         (np.fft.ifftn(fourier_grid) * np.prod(counts)).reshape(-1), "interstitial"
     )
@@ -106,11 +157,7 @@ def sample_potential_fields(
     interstitial_values = full_interstitial[outside]
 
     mesh_offsets = np.asarray(potential_export["mt_mesh_offsets"], dtype=np.int64)
-    mesh_radii = np.asarray(potential_export["mt_mesh_radii"], dtype=np.float64)
     mesh_weights = np.asarray(potential_export["mt_mesh_weights"], dtype=np.float64)
-    labels = np.asarray(potential_export["mt_channel_labels"], dtype=np.int64)
-    sample_offsets = np.asarray(potential_export["mt_sample_offsets"], dtype=np.int64)
-    mt_components = np.asarray(potential_export["mt_components"], dtype=np.complex128)
     cos_theta, theta_weights = np.polynomial.legendre.leggauss(angular_order)
     phi_count = 2 * angular_order
     phi = 2.0 * pi * np.arange(phi_count) / phi_count
@@ -130,46 +177,15 @@ def sample_potential_fields(
         directions, channels
     )
     site_centers = site_fractional @ direct_lattice
-    radii_by_site = []
     radial_weights_by_site = []
     full_by_site = []
-    spherical_by_site = []
-    for site in range(len(site_centers)):
-        mesh_slice = slice(int(mesh_offsets[site]), int(mesh_offsets[site + 1]))
-        radii = mesh_radii[mesh_slice]
-        radial_weights = mesh_weights[mesh_slice] * radii**2
-        channel_indices = np.flatnonzero(labels[:, 0] == site)
-        site_channels = tuple(
-            RealHarmonic(int(labels[index, 1]), int(labels[index, 2]))
-            for index in channel_indices
-        )
-        convention = str(potential_export["angular_basis"])
-        if convention == "complex-condon-shortley":
-            harmonics = complex_spherical_harmonics(directions, site_channels)
-        elif convention == "real-tesseral-condon-shortley":
-            harmonics = real_spherical_harmonics(directions, site_channels)
-        else:
-            raise ValueError(f"unsupported potential angular basis {convention!r}")
-        radial_coefficients = np.stack(
-            tuple(
-                mt_components[
-                    0, int(sample_offsets[index]) : int(sample_offsets[index + 1])
-                ]
-                for index in channel_indices
-            )
-        )
-        full_potential = _real_potential(
-            radial_coefficients.T @ harmonics.T, f"site {site}"
-        )
-        monopole = site_channels.index(RealHarmonic(0, 0))
-        # Match the native radial solver's Re(v00) / sqrt(4 pi) convention.
-        spherical = _real_potential(
-            radial_coefficients[monopole], f"site {site} monopole"
-        ) / np.sqrt(4.0 * pi)
-        radii_by_site.append(radii)
-        radial_weights_by_site.append(radial_weights)
-        full_by_site.append(full_potential)
-        spherical_by_site.append(spherical)
+    for site, radii in enumerate(field.radii):
+        weights = mesh_weights[mesh_offsets[site]:mesh_offsets[site + 1]]
+        radial_weights_by_site.append(weights * radii**2)
+        harmonics = field.harmonics(site, directions)
+        full_by_site.append(_real_potential(
+            field.mt_coefficients[site].T @ harmonics.T, f"site {site}"
+        ))
     return PotentialSamples(
         interstitial_points=interstitial_points,
         interstitial_values=interstitial_values,
@@ -179,10 +195,9 @@ def sample_potential_fields(
         active_angular=active_angular,
         active_gradients=active_gradients,
         site_centers=site_centers,
-        radii=tuple(radii_by_site),
+        field=field,
         radial_weights=tuple(radial_weights_by_site),
         full_potential=tuple(full_by_site),
-        spherical=tuple(spherical_by_site),
     )
 
 
@@ -312,12 +327,13 @@ def _prepare_full_potential_quadrature(
     full_weights_by_site = []
     active_weights_by_site = []
     small_weights_by_site = []
+    monopoles = samples.field.spherical
     for site in range(len(samples.site_centers)):
-        radii = samples.radii[site]
+        radii = samples.field.radii[site]
         radial_weights = samples.radial_weights[site]
         angular_weights = samples.angular_weights
         full_potential = samples.full_potential[site]
-        spherical = samples.spherical[site]
+        spherical = monopoles[site]
         quadrature_weights = (
             radial_weights[:, None] * angular_weights[None, :]
         ).reshape(-1)
@@ -348,7 +364,7 @@ def _prepare_full_potential_quadrature(
         active_gradients=samples.active_gradients,
         site_centers=samples.site_centers,
         radial_offsets=np.asarray(radial_offsets, dtype=np.int64),
-        radii=np.concatenate(samples.radii),
+        radii=np.concatenate(samples.field.radii),
         point_offsets=np.asarray(point_offsets, dtype=np.int64),
         full_weights=np.concatenate(full_weights_by_site),
         active_weights=np.concatenate(active_weights_by_site),
@@ -366,7 +382,7 @@ def _shell_quadrature(
     """Return per-site shell quadratures ``(site, points, r^2 v_R weights)``.
 
     Each potential shell is integrated once over its home image with a
-    composite Gauss--Legendre rule between the quintic tail knots times
+    composite Gauss--Legendre rule on the native radial panels times
     the sphere angular rule.  Bloch periodicity makes every
     periodic image of a shell contribute the same matrix element, and the
     integrand of sphere ``R`` is supported on its own shell only, so

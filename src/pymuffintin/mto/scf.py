@@ -32,7 +32,7 @@ from .parallel import NmtoParallel, PhaseTiming, timed_phase
 from .periodic import PeriodicUswArrays, PeriodicUswGeometry, PeriodicUswSample
 from .periodic_density import PeriodicNmtoBasisEvaluator
 from .full_potential import raw_full_potential_corrections
-from .omt import nearest_neighbor_distance, overlap_fractions
+from .omt import SHELL_DEGREE, SHELL_FREE_MODES, nearest_neighbor_distance, overlap_fractions
 from .potential import (
     build_nmto_potential,
     sample_nmto_radials,
@@ -814,13 +814,15 @@ def recipe_annotations(scf_input: NmtoScfInput) -> dict[str, str]:
         "nmto.recipe.full_potential": settings.full_potential,
         "nmto.recipe.interstitial_projection": "raw",
         "nmto.recipe.radial_interpolation": "ode-clamped-quintic",
-        "nmto.recipe.shell_fit": "c2-quintic" if shells else "none",
-        "nmto.recipe.shell_control_policy": "weighted-svd-gain15" if shells else "none",
+        "nmto.recipe.shell_fit": f"c2-hermite-degree-{SHELL_DEGREE}" if shells else "none",
+        "nmto.recipe.shell_control_policy": (
+            f"fixed-{SHELL_FREE_MODES}-bubble-galerkin-v1" if shells else "none"
+        ),
         "nmto.recipe.reference_potential": (
             "omt-shells" if omt else "spherical-mt"
         ),
         "nmto.recipe.reference_constant": (
-            "least-squares" if omt else "interstitial-mean"
+            "continuous-l2" if omt else "interstitial-mean"
         ),
         "nmto.recipe.hard_sphere_radii_bohr": ",".join(repr(float(r)) for r in hard),
         "nmto.recipe.potential_sphere_radii_bohr": ",".join(

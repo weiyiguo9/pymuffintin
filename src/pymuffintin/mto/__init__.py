@@ -27,6 +27,7 @@ from .vd import (
 )
 from .omt import (
     OmtFitDiagnostics,
+    OmtFitMoments,
     OmtShellReference,
     fit_omt_shells,
     nearest_neighbor_distance,
@@ -93,6 +94,7 @@ __all__ = [
     "NmtoOccupations",
     "FreeContinuation",
     "OmtFitDiagnostics",
+    "OmtFitMoments",
     "OmtShellReference",
     "PeriodicNmtoBasisEvaluator",
     "RealHarmonic",
