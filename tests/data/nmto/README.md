@@ -47,17 +47,12 @@ For the worst level, the masked result approached the raw reference
 roughly as $1/G$: 656, 191 and 118 meV at 7, 24 and 40 inverse bohr.
 The 1.0 meV bound was therefore out of reach on this ladder.
 
-## Class-A spline replay (`G-FPNMTO-S1v2`)
+## Historical class-A spline replay (`G-FPNMTO-S1v2`)
 
-Use [the standalone runner](../../check_nmto_s1.py) with libmuffintin
-`03e4fc1` and one thread. Use the P4 source tree only on the first call.
-For example, from the P5 checkout with `P4_SRC` pointing to the P4
-`src` directory and `REFERENCE` naming a temporary output file:
-
-```sh
-PYTHONPATH="$P4_SRC" python tests/check_nmto_s1.py --write-p4-reference "$REFERENCE"
-PYTHONPATH="$PWD/src" python tests/check_nmto_s1.py --compare "$REFERENCE"
-```
+The recorded run used `tests/check_nmto_s1.py` at pymuffintin `57363f6`,
+libmuffintin `03e4fc1` and the P4 reference at `308638e`. The runner
+belongs to that sampled-fit API; it was retired when the continuous
+fit replaced it. The observations below describe that revision.
 
 The shell target on $[1,1.5]$ bohr is
 $v(r)=(1-x)^3(1+3x+6x^2)\exp(-r)$ with $x=2(r-1)$.
@@ -88,8 +83,7 @@ At steps of 0.004, 0.002 and 0.001 bohr, the apparent jump fell by about
 a factor of eight per halving, as expected for the truncation error of
 the one-sided quartic stencil (`evd-0033`).
 The user accepted P5 on 2026-12-20 with that failure on record.
-The numerical runner is unchanged and reproduces the failure at
-$h = 10^{-3}$ bohr.
+The historical runner used $h = 10^{-3}$ bohr.
 
 ## Continuity
 
