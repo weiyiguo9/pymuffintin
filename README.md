@@ -251,9 +251,7 @@ sum. `vd` forms four-energy divided differences, the four super-unitary
 functions through third radial derivative, and the minimum-norm fifth-energy
 constraint weights used for open structures.
 
-`omt` is the overlapping-muffin-tin (Andersen's OMTA, not "optimized")
-potential construction. `fit_omt_shells` fits a periodic constant and
-overlapping quintic tails while keeping the spherical interiors fixed.
+`omt` constructs an overlapping-muffin-tin reference (Andersen's OMTA).
 `shell` extends the radial mesh into overlapping potential shells and
 back-extrapolates free waves to the hard spheres. `kink` consumes screened
 slopes and the exact radial boundary energy jets exported by `libmuffintin`,
@@ -313,8 +311,8 @@ density and potential live in the `libmuffintin` regional field (muffin-tin
 harmonics plus interstitial Fourier components) and the Coulomb problem is
 solved by the native regional solver.
 
-Both the matrix correction and the OMT fit sample the unmasked
-interstitial potential outside the hard spheres. This requires
+The matrix correction and the OMT fit use the same unmasked interstitial
+Fourier coefficients but different integration rules. This requires
 `RegionalPotential.export_interstitial()` with `raw_components_version = 1`.
 Using `raw_components` avoids reconstructing a discontinuous sphere mask.
 The masked `components` remain the LAPW operator input. Their zero mode
@@ -327,65 +325,28 @@ V_0 = \frac{\tilde V_{\mathrm{masked}}(\mathbf 0)}{\Theta_0},
 ```
 
 `nmto.recipe.reference_constant` records `interstitial-mean` for this
-choice, `interstitial-g0` for the earlier cell-normalized value, and
-`least-squares` for the fitted OMT constant.
+choice and `continuous-l2` for OMT. Earlier checkpoints used
+`interstitial-g0` for the cell-normalized value or `least-squares` for
+the sampled OMT fit.
 
 | Dimension | `reference-potential = "spherical-mt"` (default) | `reference-potential = "omt"` |
 |---|---|---|
-| Reference potential | spherical average inside each hard sphere, interstitial mean $V_0$ outside | overlapping wells: the same spherical average inside the hard sphere $a$, a constrained quintic tail on $a < r \le s$, and a least-squares constant $V_0$ |
+| Reference potential | spherical average inside each hard sphere, interstitial mean $V_0$ outside | one constant plus overlapping wells; inside a hard sphere the site's spherical average **plus all penetrating tails** |
 | Sphere radii | one radius `a` per site plays every role: USW hard sphere, kink sphere, augmentation partition, regional-field boundary | the same `a`, plus potential radii `s >= a` that may overlap |
 | Radial functions | native solve to `a`; kink jets at `a` | native solve of the well to `s`; free continuation `u0` back to `a` matching value and mass-weighted flux at `s`; kink jets from `u0` at `a` |
 | Augmentation | own active partial wave inside the own hard sphere, envelope elsewhere | additionally `(u-u0)/u0(a)` on every shell, additive across overlapping shells and into other hard spheres |
-| Full-potential matrix | direct quadrature of `V - V_ref` per orbital piece | the same, with `V - V0 - v_R` for every well piece wherever it lives; the `-v_R` shell terms use a per-site shell quadrature (Gauss--Legendre between the tail knots times the sphere angular rule) |
+| Full-potential matrix | direct quadrature of `V - V_ref` per orbital piece | the same, with `V - V0 - v_R` for every well piece wherever it lives; the `-v_R` shell terms use Gauss–Legendre on native radial panels times the sphere angular rule |
 | Envelope, kink matrix, NMTO order, Löwdin, density, Coulomb | periodic hard-sphere USW; unchanged | unchanged |
 
-For each active shell, `hard_sphere_jets` supplies the spherical potential
-and its first two derivatives from the last five interior mesh points.
-The first and last three controls of the open quintic B-spline enforce
+`fit_omt_shells` fits $V_0$ and one degree-seven polynomial per active
+shell by minimizing the cell integral of the squared error in the
+superposed potential. The two free modes per shell are independent of
+the native mesh. See [the continuous OMT fit](doc/01_continuous_omt_fit.md)
+for the endpoint constraints, field moments and regularity trade-off.
 
-```math
-v_R^{(j)}(a_R) = (V_{\mathrm{sph},R}-V_0)^{(j)}(a_R),\qquad
-v_R^{(j)}(s_R) = 0,\qquad j=0,1,2.
-```
-
-The native shell mesh supplies candidate knots, not a required number
-of fit parameters. `fit_omt_shells` starts with all interior knots and
-fits the free controls jointly with $V_0$, including all overlapping
-images. The weighted design determines which controls are supported,
-without counting floating-point distances as distinct observations.
-For a design $A$ and diagonal row weights $W$, the map from sampled
-right-hand sides to controls is
-
-```math
-T = (W^{1/2} A)^+ W^{1/2}.
-```
-
-A control must be identifiable (no component in the numerical null
-space) and its row of $T$ must have absolute sum at most 15. This limits
-the worst-case amplification of bounded sample errors. The uniform
-quintic knot stencil $(1,26,66,26,1)/120$ attenuates alternating controls
-by $2/15$; the budget allows twice the inverse gain for a sample minus
-a fitted background. Densely sampled radial fits measured peak gains of
-12.46 on 17 knots and 11.79 on 7 knots, both below 15. The policy bounds
-amplification only: on coarse grids the fitted tails still depend on
-which directions the grid samples at each radius, so symmetry-equivalent
-sites can differ.
-
-Each unsupported site loses half its free controls (rounding the count
-down). The fit rebuilds its endpoint constraints on the reduced knots.
-If only the shared constant is unsupported, all sites are thinned.
-With no free controls, the tail is the unique quintic Hermite polynomial
-for the fitted constant. If even this scalar fit has excessive gain, the
-background is the weighted mean of the interstitial observations.
-`OmtFitDiagnostics` records `free_controls_per_site`, the smallest and
-largest singular values of the solved system, and whether this
-`interstitial_mean_anchor` was needed. Checkpoints record
-`nmto.recipe.shell_control_policy` as `weighted-svd-gain15` for active shells.
-
-The native radial solve and the shell quadrature sample the same fitted
-spline on the original mesh and panels. With $s=a$ there is no tail.
-Requested potential radii are rounded up to the
-next native exponential-mesh point so the tail knots are mesh points:
+With $s=a$ there is no tail. Requested potential radii are rounded up to
+the next native exponential-mesh point. Interior shell nodes are for
+radial sampling and matrix quadrature, not fit knots:
 
 ```toml
 [task.scf.nmto]
@@ -432,8 +393,9 @@ region rather than moving the valence nodes:
 energy-mesh = [-0.35, 0.25, 0.85]   # valence-band bottom, mid gap region, conduction
 ```
 
-Diamond at a fixed potential (2x2x2 probe, converged LAPW on the same
-potential as reference): with the two-node mesh `[-0.1, 0.2]` the four lowest
+Historical diamond results at a fixed potential (2x2x2 probe, sampled OMT
+fit, converged LAPW on the same potential as reference): with the two-node
+mesh `[-0.1, 0.2]` the four lowest
 conduction bands deviate by 0.34 eV RMS for the default recipe and 0.44 eV
 for `omt` with `s = 1.2 a`; with the three-node mesh above they deviate by
 0.18 eV and 0.12 eV, and by 0.11 eV for `omt` plus `l-max = 3`. The valence
@@ -454,9 +416,8 @@ interstitial-volume errors for bcc (`N_R=51`, `a=0.8t`) and diamond
 (`N_R=159`, `a=0.8t`). This is a fixed-parameter Python oracle, not a Rust
 production density representation.
 
-The frozen-hydrogen OMT regression pins the checkpoint's spherical interior,
-checks overlap fractions at 3.2, 4.0 and 4.8 bohr, and checks that refining
-the nested tail knots at 4.8 bohr reduces the weighted RMS residual. The
+The frozen-hydrogen OMT regression pins the checkpoint's spherical interior
+and checks overlap fractions at 3.2, 4.0 and 4.8 bohr. The
 frozen-hydrogen NMTO/LAPW regression compares a second-order, s-channel NMTO at
 Gamma with the lowest Gamma LAPW eigenvalue exported from the same checkpoint
 using `g-cutoff = 5.0 Bohr^-1`; the two differ by less than 2 mHa. These are
