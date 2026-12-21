@@ -72,6 +72,17 @@ def test_first_moment_archive_requires_its_own_split(tmp_path: Path) -> None:
             load_first_moment(path)
 
 
+def test_control_loader_rejects_unknown_untagged_or_moment_archive(tmp_path, monkeypatch):
+    import bdmk_fixture
+
+    path = tmp_path / "diamond.npz"
+    monkeypatch.setattr(bdmk_fixture, "ARCHIVE", path)
+    for metadata in ({}, {"usw_split": "first-moment"}):
+        np.savez(path, **metadata)
+        with pytest.raises(ValueError, match="expected usw_split='reference'"):
+            bdmk_fixture.load_diamond()
+
+
 @pytest.mark.parametrize("route", ["spherical-mt", "omt"])
 def test_primitive_diamond_reference_ranks(route: str, tmp_path: Path) -> None:
     pytest.importorskip("libmuffintin")
