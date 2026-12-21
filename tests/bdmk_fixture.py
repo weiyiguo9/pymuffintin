@@ -118,16 +118,18 @@ def _solve_carbon_cores(problem, potential):
     return core, radii, occupations * (p**2 + q**2) / (4 * np.pi * radii**2)
 
 
-def freeze(archive: Path = ARCHIVE, *, usw_split: UswSplit = "reference") -> None:
+def freeze(
+    archive: Path = ARCHIVE, *, usw_split: UswSplit = "reference", rehearsal: bool = False,
+) -> None:
     from unittest.mock import patch
 
     from nmto_cubic import cubic_diamond_input
     from pymuffintin.mto import potential as radial_solver, scf
     from pymuffintin.mto.omt import SHELL_FREE_MODES
 
-    if usw_split != "reference" and archive.resolve() == ARCHIVE.resolve():
-        raise ValueError("a first-moment solve requires a separate diamond archive")
-    problem = cubic_diamond_input(usw_split=usw_split)
+    if (usw_split != "reference" or rehearsal) and archive.resolve() == ARCHIVE.resolve():
+        raise ValueError("a candidate or rehearsal requires a separate diamond archive")
+    problem = cubic_diamond_input(usw_split=usw_split, rehearsal=rehearsal)
     geometries, weights, tables = scf._prepare_periodic_basis(problem, None)
     potential = scf.build_nmto_potential(
         problem.native, problem.initial_density, problem.settings.xc,
@@ -143,24 +145,40 @@ def freeze(archive: Path = ARCHIVE, *, usw_split: UswSplit = "reference") -> Non
         outer[id(radial)] = kwargs["outer_derivatives"]
         return radial
 
-    # Capture exactly what reaches the regional projector, before its
-    # represented-charge normalization. Leave the full iteration intact.
+    # Retain the actual pre-normalization regional object as well as its
+    # input matrices, so the normalized valence can be integrated without core.
+    assemble = scf.assemble_nmto_regional_density
+    valence = None
+
+    def capture_density(*args, **kwargs):
+        nonlocal valence
+        valence = assemble(*args, **kwargs)
+        return valence
+
     with (
         patch.object(radial_solver, "ScalarRadialSamples", capture_radial),
-        patch.object(
-            scf, "assemble_nmto_regional_density", wraps=scf.assemble_nmto_regional_density
-        ) as assemble,
+        patch.object(scf, "assemble_nmto_regional_density", side_effect=capture_density) as density,
     ):
         step = scf._solve_nmto_iteration(
             problem, potential, core, geometries=geometries, k_weights=weights,
             symmetry_tables=tables, timing=lambda phase, t: print(phase, t),
         )
-    evaluator, matrices = assemble.call_args.args[3:5]
+    evaluator, matrices = density.call_args.args[3:5]
+    normalized = valence.add_scaled(step.valence_normalization - 1.0, valence)
     arrays = {key: getattr(evaluator, key) for key in EVALUATOR_ARRAYS}
     arrays.update(
         channels=[(c.l, c.m) for c in evaluator.channels],
         g_cutoff=geometries[0].g_cutoff, reference_energy=geometries[0].reference_energy,
-        usw_split=geometries[0].usw_split,
+        usw_split=usw_split, geometry_split=geometries[0].usw_split,
+        recipe_split=scf.recipe_annotations(problem)["nmto.recipe.usw_split"],
+        rehearsal=rehearsal, g_vectors=problem.g_vectors, density_l_max=problem.density_l_max,
+        k_mesh=problem.settings.k_mesh, k_shift=problem.settings.k_shift,
+        reference_constant=step.reference_constant, reference_rms=step.reference_rms,
+        chemical_potential=step.occupations.chemical_potential,
+        occupied_count=step.occupations.electron_count, core_count=sum(core.requested_charges()),
+        represented_count=step.represented_electrons, normalization=step.valence_normalization,
+        normalized_count=normalized.electron_count(),
+        correction_antihermitian_norms=step.correction_antihermitian_norms,
         lattice_radius=geometries[0].lattice_radius, density_matrices=matrices,
         radial_keys=list(evaluator.radial_samples), atomic_numbers=problem.atomic_numbers,
         eigenvalues=step.bands.energies, occupations=step.occupations.values,
@@ -185,12 +203,15 @@ def freeze(archive: Path = ARCHIVE, *, usw_split: UswSplit = "reference") -> Non
     points = np.array([[.21, .13, .11], [1.5, .1, .2], [3.1, .2, .3]])
     arrays["replay_points"] = points
     arrays["replay_raw_density"] = evaluator.raw_density(points, matrices)
+    if rehearsal and usw_split == "reference":
+        # Exercise the digest-pinned untagged reader on the development pair.
+        del arrays["usw_split"]
     with archive.open("wb" if usw_split == "reference" else "xb") as stream:
         np.savez_compressed(stream, allow_pickle=False, **arrays)
     print("extended core mesh", core_radii.shape, "outer radius", core_radii[0, -1])
     print("N_occ", step.occupations.electron_count, "regional N_rep", step.represented_electrons)
     # The 16 spin-degenerate valence bands, excluding thermal tails.
-    occupied = step.bands.energies[:, :16]
+    occupied = step.bands.energies[:, :2 * len(evaluator.site_fractional)]
     print("occupied band range (Ha)", occupied.min(), occupied.max())
     print("OMT free modes per active shell", SHELL_FREE_MODES)
     print("OMT constant (Ha)", step.reference_constant, "weighted RMS (Ha)", step.reference_rms)
