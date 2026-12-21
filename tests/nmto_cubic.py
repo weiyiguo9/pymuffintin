@@ -3,9 +3,10 @@
 import numpy as np
 
 from pymuffintin.mto import NmtoScfInput, NmtoScfSettings
+from pymuffintin.mto.periodic import UswSplit
 
 
-def cubic_diamond_input() -> NmtoScfInput:
+def cubic_diamond_input(*, usw_split: UswSplit = "reference") -> NmtoScfInput:
     """Build the native first-step carbon-diamond SCF input."""
     import libmuffintin as mt
 
@@ -38,7 +39,7 @@ def cubic_diamond_input() -> NmtoScfInput:
     settings = NmtoScfSettings(
         electron_count=48., energy_mesh=(-.35, .25, .85),
         k_mesh=(2, 2, 2), k_shift=(.5, .5, .5), l_max=1, temperature=.02,
-        reciprocal_cutoff=9., lattice_sum_radius=12., reference_energy=-1.,
+        reciprocal_cutoff=9., lattice_sum_radius=12., reference_energy=-1., usw_split=usw_split,
         mixing_kind="linear", mixing_history=None, matrix_angular_order=4, xc_angular_order=17,
         full_potential="regional-fft", reference_potential="omt", potential_radius_scale=1.25,
     )

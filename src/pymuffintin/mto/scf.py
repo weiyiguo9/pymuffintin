@@ -29,7 +29,14 @@ from .electrons import (
 from .kink import BoundaryJets, build_kink_mesh
 from .nmto import LowdinResult, NmtoResult, build_nmto
 from .parallel import NmtoParallel, PhaseTiming, timed_phase
-from .periodic import PeriodicUswArrays, PeriodicUswGeometry, PeriodicUswSample
+from .periodic import (
+    PeriodicUswArrays,
+    PeriodicUswGeometry,
+    PeriodicUswSample,
+    ReferenceMoment,
+    UswSplit,
+    validate_usw_split,
+)
 from .periodic_density import PeriodicNmtoBasisEvaluator
 from .full_potential import raw_full_potential_corrections
 from .omt import SHELL_DEGREE, SHELL_FREE_MODES, nearest_neighbor_distance, overlap_fractions
@@ -106,8 +113,10 @@ class NmtoScfSettings:
     potential_radii: Mapping[str, float] | None = None
     full_potential: Literal["regional-fft", "mt-bdmk"] = "regional-fft"
     bdmk: BdmkSettings | None = None
+    usw_split: UswSplit = "reference"
 
     def __post_init__(self) -> None:
+        validate_usw_split(self.usw_split)
         if self.full_potential == "mt-bdmk":
             raise ValueError("NMTO full_potential='mt-bdmk' is not implemented yet")
         if self.full_potential != "regional-fft":
@@ -201,6 +210,7 @@ class NmtoScfSettings:
             reciprocal_cutoff=float(nmto["reciprocal-cutoff"]),
             lattice_sum_radius=float(nmto["lattice-sum-radius"]),
             reference_energy=float(nmto["reference-energy"]),
+            usw_split=nmto.get("usw-split", "reference"),
             matrix_angular_order=int(nmto["matrix-angular-order"]),
             xc_angular_order=(
                 int(nmto["xc-angular-order"])
@@ -609,6 +619,7 @@ class NmtoScfResult:
     reference_rms_history: FloatArray
     k_sampling: IrreducibleKMesh | None
     _restart_checkpoint: object | None
+    usw_split: UswSplit
 
     def restart_checkpoint(self) -> object:
         if self._restart_checkpoint is None:
@@ -781,6 +792,7 @@ def run_nmto_scf(
                         reference_rms_history=np.asarray(reference_rms_history),
                         k_sampling=scf_input.k_mesh_reduction,
                         _restart_checkpoint=restart_checkpoint,
+                        usw_split=settings.usw_split,
                     )
                 with timed_phase("mix", timing, parallel):
                     with nullcontext() if parallel is None else parallel.local_stage():
@@ -841,6 +853,7 @@ def recipe_annotations(scf_input: NmtoScfInput) -> dict[str, str]:
             float(np.max(overlap_fractions(scf_input.lattice, centers, potential)))
         ),
         "nmto.recipe.envelope": "periodic-usw-hard-sphere",
+        "nmto.recipe.usw_split": settings.usw_split,
         "nmto.recipe.augmentation": (
             "single-hard-sphere+additive-shells" if shells else "single-hard-sphere"
         ),
@@ -1076,6 +1089,7 @@ def _prepare_periodic_basis(
             g_cutoff=settings.reciprocal_cutoff,
             reference_energy=settings.reference_energy,
             lattice_radius=settings.lattice_sum_radius,
+            usw_split=settings.usw_split,
             shared=shared,
         )
 
@@ -1098,7 +1112,8 @@ def _prepare_periodic_basis(
     indices = parallel.shared_array((offsets[-1], 3), np.int64)
     kinetic = parallel.shared_array((offsets[-1],), np.float64)
     form = parallel.shared_array((offsets[-1], size), np.complex128)
-    boundary = parallel.shared_array((k_count, size, size), np.complex128)
+    first_moment = settings.usw_split == "first-moment"
+    boundary = parallel.shared_array((k_count, 2 if first_moment else 1, size, size), np.complex128)
     with parallel.local_stage():
         for i, item in owned.items():
             block = slice(*spans[i])
@@ -1106,7 +1121,9 @@ def _prepare_periodic_basis(
             indices[block] = item.reciprocal_indices
             kinetic[block] = item.kinetic_energies
             form[block] = item.form_factors
-            boundary[i] = item.reference_boundary
+            boundary[i, 0] = item.reference_boundary
+            if item.moment is not None:
+                boundary[i, 1] = item.moment.boundary
     for array in (vectors, indices, kinetic, form):
         parallel.publish_blocks(array, spans)
         array.flags.writeable = False
@@ -1117,10 +1134,15 @@ def _prepare_periodic_basis(
     translations = parallel.broadcast_array(None if first is None else first.translations)
     regular = parallel.broadcast_array(None if first is None else first.reference_regular)
     hankel = parallel.broadcast_array(None if first is None else first.reference_hankel)
+    if first_moment:
+        moment = None if first is None else first.moment
+        regular_dot = parallel.broadcast_array(None if moment is None else moment.regular)
+        hankel_dot = parallel.broadcast_array(None if moment is None else moment.hankel)
     geometries = tuple(
         geometry(i, PeriodicUswArrays(
             translations, vectors[start:stop], indices[start:stop], kinetic[start:stop],
-            form[start:stop], boundary[i], regular, hankel,
+            form[start:stop], boundary[i, 0], regular, hankel,
+            ReferenceMoment(boundary[i, 1], regular_dot, hankel_dot) if first_moment else None,
         ))
         for i, (start, stop) in enumerate(spans)
     )

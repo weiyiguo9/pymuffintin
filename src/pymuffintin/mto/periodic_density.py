@@ -110,7 +110,8 @@ class PeriodicNmtoBasisEvaluator:
         """Limit each all-k reference-envelope array to about 64 MiB."""
 
         basis_size = len(self.site_fractional) * len(self.channels)
-        bytes_per_point = np.dtype(np.complex128).itemsize * len(self.k_cartesian) * basis_size
+        layers = 2 if self.periodic_samples[0][0].geometry.moment is not None else 1
+        bytes_per_point = np.dtype(np.complex128).itemsize * len(self.k_cartesian) * basis_size * layers
         return max(1, (64 * 1024**2) // bytes_per_point)
 
     def density(self, points: FloatArray, density_matrices: NumericArray) -> FloatArray:

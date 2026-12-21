@@ -283,6 +283,8 @@ def test_invalid_route_fails_before_loading_checkpoint(tmp_path, options, error)
 
 
 def test_settings_validate_the_reference_potential_recipe() -> None:
+    with pytest.raises(ValueError, match="usw_split"):
+        replace(_settings(), usw_split="unknown")
     with pytest.raises(ValueError, match="reference_potential"):
         replace(_settings(), reference_potential="optimized")
     with pytest.raises(ValueError, match="potential_radius_scale"):
@@ -313,6 +315,7 @@ def test_settings_read_the_omt_keys_from_a_task() -> None:
             "reciprocal-cutoff": 12.6,
             "lattice-sum-radius": 16.0,
             "reference-energy": -1.0,
+            "usw-split": "first-moment",
             "matrix-angular-order": 8,
             "xc-angular-order": 17,
             "reference-potential": "omt",
@@ -321,15 +324,18 @@ def test_settings_read_the_omt_keys_from_a_task() -> None:
         },
     }
     settings = NmtoScfSettings.from_task(task)
+    assert settings.usw_split == "first-moment"
     assert settings.reference_potential == "omt"
     assert settings.potential_radius_scale == 1.2
     assert settings.potential_radii == {"C": 1.75}
     assert settings.xc_angular_order == 17
     del task["nmto"]["reference-potential"]
+    del task["nmto"]["usw-split"]
     del task["nmto"]["potential-radius-scale"]
     del task["nmto"]["potential-radii"]
     del task["nmto"]["xc-angular-order"]
     default = NmtoScfSettings.from_task(task)
+    assert default.usw_split == "reference"
     assert default.reference_potential == "spherical-mt"
     assert default.potential_radii is None
     assert default.xc_angular_order is None
@@ -358,6 +364,7 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
     from pymuffintin.mto.scf import _checkpoint_annotations, recipe_annotations
 
     default = recipe_annotations(_diamond_input(_settings()))
+    assert default["nmto.recipe.usw_split"] == "reference"
     assert default["nmto.recipe.full_potential"] == "regional-fft"
     assert default["nmto.recipe.interstitial_projection"] == "raw"
     assert default["nmto.recipe.radial_interpolation"] == "ode-clamped-quintic"
@@ -376,9 +383,11 @@ def test_recipe_annotations_distinguish_the_reference_and_sphere_roles() -> None
 
     omt = recipe_annotations(
         _diamond_input(
-            replace(_settings(), reference_potential="omt"), potential_sphere_radii=(1.7, 1.7)
+            replace(_settings(), reference_potential="omt", usw_split="first-moment"),
+            potential_sphere_radii=(1.7, 1.7),
         )
     )
+    assert omt["nmto.recipe.usw_split"] == "first-moment"
     assert omt["nmto.recipe.reference_potential"] == "omt-shells"
     assert omt["nmto.recipe.reference_constant"] == "continuous-l2"
     assert omt["nmto.recipe.shell_fit"] == "c2-hermite-degree-7"

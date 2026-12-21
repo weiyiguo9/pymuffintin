@@ -7,6 +7,7 @@ rerun on the current fixture.
 """
 
 from dataclasses import fields
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -16,11 +17,12 @@ from pymuffintin.mto import (
     exponential_mesh,
 )
 from pymuffintin.mto.density import ScalarRadialSamples
-from pymuffintin.mto.periodic import PeriodicUswGeometry
+from pymuffintin.mto.periodic import PeriodicUswGeometry, UswSplit
 from pymuffintin.symmetry import SymmetryDataset
 
 
 ARCHIVE = Path(__file__).parent / "data" / "bdmk" / "diamond.npz"
+UNTAGGED_CONTROL_SHA256 = "f6db3d7500b6e884275b2227bbbf02662ef8b5c28f559b08d900b00a0c306631"
 EVALUATOR_ARRAYS = (
     "direct_lattice", "site_fractional", "muffin_tin_radii", "potential_sphere_radii",
     "energies", "interstitial_energies", "k_cartesian", "k_weights", "symmetry_operation_indices",
@@ -28,8 +30,26 @@ EVALUATOR_ARRAYS = (
 
 
 def load_diamond() -> tuple[PeriodicNmtoBasisEvaluator, np.ndarray]:
-    """Rebuild only the free envelopes. No native potential or band solve."""
-    with np.load(ARCHIVE, allow_pickle=False) as data:
+    """The original control predates split tags; only its known digest identifies it."""
+    legacy = sha256(ARCHIVE.read_bytes()).hexdigest() == UNTAGGED_CONTROL_SHA256
+    return _load_archive(ARCHIVE, "reference", legacy=legacy)
+
+
+def load_first_moment(path: Path) -> tuple[PeriodicNmtoBasisEvaluator, np.ndarray]:
+    """Require an explicitly tagged candidate, never the frozen control."""
+    if path.resolve() == ARCHIVE.resolve():
+        raise ValueError("the control archive is not a first-moment candidate")
+    return _load_archive(path, "first-moment", legacy=False)
+
+
+def _load_archive(
+    archive: Path, split: UswSplit, *, legacy: bool
+) -> tuple[PeriodicNmtoBasisEvaluator, np.ndarray]:
+    """Rebuild only the matching free envelopes. No native potential or band solve."""
+    with np.load(archive, allow_pickle=False) as data:
+        if not legacy and ("usw_split" not in data or data["usw_split"].item() != split):
+            raise ValueError(f"{archive}: expected usw_split={split!r}")
+
         def unpack(prefix, cls):
             result = {}
             for item in fields(cls):
@@ -57,7 +77,7 @@ def load_diamond() -> tuple[PeriodicNmtoBasisEvaluator, np.ndarray]:
                 sites=arrays["site_fractional"] @ arrays["direct_lattice"],
                 radii=arrays["muffin_tin_radii"], channels=channels, k=k,
                 g_cutoff=data["g_cutoff"].item(), reference_energy=data["reference_energy"].item(),
-                lattice_radius=data["lattice_radius"].item(),
+                lattice_radius=data["lattice_radius"].item(), usw_split=split,
             )
             samples.append(tuple(geometry.sample(float(e)) for e in arrays["interstitial_energies"]))
             lowdin = LowdinResult(**unpack(f"lowdin.{i}.", LowdinResult))
@@ -98,14 +118,16 @@ def _solve_carbon_cores(problem, potential):
     return core, radii, occupations * (p**2 + q**2) / (4 * np.pi * radii**2)
 
 
-def freeze() -> None:
+def freeze(archive: Path = ARCHIVE, *, usw_split: UswSplit = "reference") -> None:
     from unittest.mock import patch
 
     from nmto_cubic import cubic_diamond_input
     from pymuffintin.mto import potential as radial_solver, scf
     from pymuffintin.mto.omt import SHELL_FREE_MODES
 
-    problem = cubic_diamond_input()
+    if usw_split != "reference" and archive.resolve() == ARCHIVE.resolve():
+        raise ValueError("a first-moment solve requires a separate diamond archive")
+    problem = cubic_diamond_input(usw_split=usw_split)
     geometries, weights, tables = scf._prepare_periodic_basis(problem, None)
     potential = scf.build_nmto_potential(
         problem.native, problem.initial_density, problem.settings.xc,
@@ -138,6 +160,7 @@ def freeze() -> None:
     arrays.update(
         channels=[(c.l, c.m) for c in evaluator.channels],
         g_cutoff=geometries[0].g_cutoff, reference_energy=geometries[0].reference_energy,
+        usw_split=geometries[0].usw_split,
         lattice_radius=geometries[0].lattice_radius, density_matrices=matrices,
         radial_keys=list(evaluator.radial_samples), atomic_numbers=problem.atomic_numbers,
         eigenvalues=step.bands.energies, occupations=step.occupations.values,
@@ -162,7 +185,8 @@ def freeze() -> None:
     points = np.array([[.21, .13, .11], [1.5, .1, .2], [3.1, .2, .3]])
     arrays["replay_points"] = points
     arrays["replay_raw_density"] = evaluator.raw_density(points, matrices)
-    np.savez_compressed(ARCHIVE, allow_pickle=False, **arrays)
+    with archive.open("wb" if usw_split == "reference" else "xb") as stream:
+        np.savez_compressed(stream, allow_pickle=False, **arrays)
     print("extended core mesh", core_radii.shape, "outer radius", core_radii[0, -1])
     print("N_occ", step.occupations.electron_count, "regional N_rep", step.represented_electrons)
     # The 16 spin-degenerate valence bands, excluding thermal tails.
@@ -171,7 +195,7 @@ def freeze() -> None:
     print("OMT free modes per active shell", SHELL_FREE_MODES)
     print("OMT constant (Ha)", step.reference_constant, "weighted RMS (Ha)", step.reference_rms)
     print("k weights", weights, "operations", len(evaluator.symmetry_operation_indices))
-    print(ARCHIVE, ARCHIVE.stat().st_size, "bytes")
+    print(archive, archive.stat().st_size, "bytes")
 
 
 if __name__ == "__main__":

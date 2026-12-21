@@ -1,5 +1,6 @@
 """First corrected NMTO iteration on conventional and primitive diamond."""
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -44,6 +45,31 @@ def test_cubic_diamond_first_step_occupancy_and_band_window() -> None:
     occupied_bands = step.bands.energies[:, :16]
     lower, upper = -0.35 - 0.5, 0.85 + 0.5
     assert ((occupied_bands >= lower) & (occupied_bands <= upper)).all()
+
+
+def test_first_moment_primitive_omt_correction_and_density(tmp_path: Path) -> None:
+    pytest.importorskip("libmuffintin")
+    problem = diamond_input("omt", tmp_path)
+    problem = replace(problem, settings=replace(problem.settings, usw_split="first-moment"))
+    with patch.object(
+        scf, "raw_full_potential_corrections", wraps=scf.raw_full_potential_corrections
+    ) as correction:
+        step = _first_step(problem)
+    evaluator = correction.call_args.args[0]
+    assert all(nodes[0].geometry.moment is not None for nodes in evaluator.periodic_samples)
+    assert np.isfinite(step.bands.energies).all()
+    assert step.occupations.electron_count == pytest.approx(8.0, rel=0, abs=1e-10)
+    assert np.isfinite(step.represented_electrons) and step.represented_electrons > 0
+
+
+def test_first_moment_archive_requires_its_own_split(tmp_path: Path) -> None:
+    from bdmk_fixture import load_first_moment
+
+    for metadata in ({}, {"usw_split": "reference"}):
+        path = tmp_path / "other.npz"
+        np.savez(path, **metadata)
+        with pytest.raises(ValueError, match="usw_split"):
+            load_first_moment(path)
 
 
 @pytest.mark.parametrize("route", ["spherical-mt", "omt"])

@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
@@ -25,7 +27,9 @@ def geometry() -> PeriodicUswGeometry:
     )
 
 
-def test_periodic_slope_derivative_and_resolvent_difference(geometry) -> None:
+@pytest.mark.parametrize("split", ["reference", "first-moment"])
+def test_periodic_slope_derivative_and_resolvent_difference(geometry, split) -> None:
+    geometry = replace(geometry, usw_split=split)
     energies = (-0.2, 0.17)
     samples = tuple(geometry.sample(energy) for energy in energies)
     radius = np.repeat(geometry.radii, len(geometry.channels))
@@ -42,13 +46,18 @@ def test_periodic_slope_derivative_and_resolvent_difference(geometry) -> None:
         weighted = radius[:, None] * sample.slope
         np.testing.assert_allclose(weighted, weighted.conj().T, atol=2.0e-12)
 
-    # The unknown reference sum cancels: this independently checks the
-    # spectral energy difference, its sign, and the Hartree denominator.
+    # The constant reference cancels. The first moment leaves its real
+    # trace derivative minus the derivative of the retained Fourier sum.
     kinetic = 0.5 * np.sum(geometry.wave_vectors**2, axis=1)
     weight = (energies[0] - energies[1]) / (
         geometry.volume * (kinetic - energies[0]) * (kinetic - energies[1])
     )
     expected = geometry.form_factors.conj().T @ (weight[:, None] * geometry.form_factors)
+    if split == "first-moment":
+        reference = geometry.form_factors / (kinetic - geometry.reference_energy)[:, None]
+        expected += (energies[0] - energies[1]) * (
+            geometry.moment.boundary - reference.conj().T @ reference / geometry.volume
+        )
     identity = np.eye(len(samples[0].boundary_inverse))
     actual = np.linalg.solve(samples[0].boundary_inverse, identity) - np.linalg.solve(
         samples[1].boundary_inverse, identity
@@ -95,8 +104,10 @@ def test_reference_boundary_projection_and_bloch_covariance(geometry) -> None:
     )
 
 
-def test_batched_nodes_share_one_nufft_and_real_space_layers(geometry, monkeypatch) -> None:
+@pytest.mark.parametrize("split", ["reference", "first-moment"])
+def test_batched_nodes_share_one_nufft_and_real_space_layers(geometry, monkeypatch, split) -> None:
     finufft = pytest.importorskip("finufft")
+    geometry = replace(geometry, usw_split=split)
     points = np.array([[0.8, 0.9, 1.0], [1.7, 0.8, 1.1], [2.8, 3.0, 2.4]])
     samples = tuple(geometry.sample(energy) for energy in (-0.2, -0.05, 0.17))
     expected = np.stack([sample.evaluate(points) for sample in samples])
@@ -113,6 +124,65 @@ def test_batched_nodes_share_one_nufft_and_real_space_layers(geometry, monkeypat
     actual = evaluate_energy_nodes(samples, points, reference_values=layers[0])
     assert batches == [len(samples) * expected.shape[2]]
     np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
+
+
+def test_first_moment_matches_differenced_real_layer_and_direct_plane_waves(geometry) -> None:
+    pytest.importorskip("finufft")
+    # Differentiate the original unnormalized construction, including its
+    # self term, off-site angular powers, translated images and r=0 limit.
+    old = replace(geometry, lattice_radius=9.0, g_cutoff=4.0)
+    new = replace(old, usw_split="first-moment")
+    points = np.array([[0.8, 0.9, 1.0], [1.1, 0.9, 1.0], [1.4, 0.9, 1.0],
+                       [1.7, 0.8, 1.1], [7.5, 2.1, 2.6]])
+    step = 2e-5
+    plus, minus = (replace(old, reference_energy=old.reference_energy + h)
+                   for h in (step, -step))
+    derivative = (plus.reference_values(points) - minus.reference_values(points)) / (2*step)
+    trace = (plus.reference_boundary - minus.reference_boundary) / (2*step)
+    pair = new.reference_values(points)
+    np.testing.assert_allclose(pair[0], old.reference_values(points), atol=2e-13, rtol=0)
+    np.testing.assert_allclose(pair[1], derivative, atol=2e-9, rtol=0)
+    np.testing.assert_allclose(new.moment.boundary, trace, atol=2e-9, rtol=0)
+
+    samples = tuple(new.sample(e) for e in (old.reference_energy, -0.2, 0.17))
+    values = evaluate_energy_nodes(samples, points, reference_values=pair)
+    form = old.form_factors
+    star = 1 / (old.kinetic_energies - old.reference_energy)
+    plane = np.exp(1j * points @ old.wave_vectors.T)
+    for sample, result in zip(samples, values, strict=True):
+        delta = sample.energy - old.reference_energy
+        residual = 1 / (old.kinetic_energies - sample.energy) - star - delta * star**2
+        coefficients = residual[:, None] * form / old.volume
+        boundary = old.reference_boundary + delta * trace + form.conj().T @ coefficients
+        layer = old.reference_values(points) + delta * derivative + plane @ coefficients
+        np.testing.assert_allclose(result @ boundary, layer, atol=2e-8, rtol=0)
+    with pytest.raises(ValueError, match="usw_split"):
+        samples[0].evaluate(points, reference_values=pair[0])
+
+
+def test_first_moment_has_the_node_layer_jumps_through_order_four(geometry) -> None:
+    # Isolate one image; the exact negative-node layer is a separate
+    # construction. Multiplication by r² removes the s,p exterior poles
+    # from the one-sided stencils without changing matching through four.
+    ref = replace(geometry, sites=geometry.sites[:1], radii=np.array([1.1]),
+                  lattice_radius=2.0, usw_split="first-moment")
+    node = replace(ref, reference_energy=-0.3, usw_split="reference")
+    step = 0.03
+    grid = np.arange(10)
+    weights = np.array([
+        np.polynomial.Polynomial.fromroots(np.delete(grid, i)).coef[3:5]
+        / np.prod(i - np.delete(grid, i)) for i in grid
+    ]).T * np.array([6, 24])[:, None]
+    traces = []
+    for sign in (-1, 1):
+        r = ref.radii[0] + sign * step * grid
+        points = ref.sites[0] + r[:, None] * np.array([0.6, 0.0, 0.8])
+        value, dot = ref.reference_values(points)
+        difference = value + (node.reference_energy - ref.reference_energy) * dot
+        difference -= node.reference_values(points)
+        traces.append((weights @ (r[:, None]**2 * difference))
+                      / (sign * step)**np.array([[3], [4]]))
+    np.testing.assert_allclose(traces[1] - traces[0], 0, atol=2e-4)
 
 
 def test_n1_constant_potential_has_positive_overlap_and_free_eigenvalue() -> None:

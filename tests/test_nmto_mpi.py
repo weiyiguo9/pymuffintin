@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +16,35 @@ FIXTURES = LIBMUFFINTIN / "python" / "tests" / "fixtures"
 
 def _mpi():
     return pytest.importorskip("mpi4py.MPI")
+
+
+def test_first_moment_shared_geometry_and_nodes() -> None:
+    from test_nmto_scf_input import _diamond_input, _settings
+
+    comm = _mpi().COMM_WORLD
+    problem = _diamond_input(replace(
+        _settings(symmetry=False), usw_split="first-moment", k_mesh=(2, 1, 1),
+        l_max=1, reciprocal_cutoff=3.0, lattice_sum_radius=7.0,
+    ))
+    energies = np.array([-0.43, -0.11, 0.17])
+    points = np.array([[0.1, 0.3, 0.2], [1.6, 1.3, 1.5], [2.5, 0.9, 0.3]])
+    serial, _, _ = _prepare_periodic_basis(problem, None)
+    expected = scf._periodic_samples(serial, energies, None)
+    with NmtoParallel(comm) as parallel:
+        shared, _, _ = _prepare_periodic_basis(problem, parallel)
+        packed = scf._periodic_samples(shared, energies, parallel)
+        layers = shared[0].reference_values(points, k_cartesian=np.stack([g.k for g in shared]))
+        for i, geometry in enumerate(shared):
+            for array in geometry.moment:
+                assert not array.flags.writeable
+            for sample, ref in zip(packed[i], expected[i], strict=True):
+                for key in ("slope", "slope_derivative", "boundary_inverse", "fourier_coefficients"):
+                    np.testing.assert_allclose(getattr(sample, key), getattr(ref, key),
+                                               rtol=1e-11, atol=1e-12)
+                np.testing.assert_allclose(
+                    sample.evaluate(points, reference_values=layers[i]), ref.evaluate(points),
+                    rtol=1e-11, atol=1e-12,
+                )
 
 
 def _hydrogen_iteration_input():
@@ -65,6 +95,7 @@ def _hydrogen_iteration_input():
         reciprocal_cutoff=2.0,
         lattice_sum_radius=8.1,
         reference_energy=-1.0,
+        usw_split="reference",
         matrix_angular_order=2,
         electron_count=1.0,
         temperature=0.02,

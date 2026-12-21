@@ -173,6 +173,7 @@ def test_nmto_scf_mixes_until_energy_and_density_converge(monkeypatch, use_mpi, 
     ]
     assert all(np.isfinite(seconds) and seconds >= 0 for _, _, seconds in timings)
     assert result.iterations == 2
+    assert result.usw_split == "reference"
     assert result.total_energy == -1.0
     assert result.density is density
     np.testing.assert_allclose(result.energy_history, [-1.1, -1.0])
