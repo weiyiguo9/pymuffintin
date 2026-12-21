@@ -1,9 +1,9 @@
 # 02. Radial seams of periodic NMTO orbitals and density
 
 The hard sphere and the potential sphere have different third derivative
-defects. A finite Fourier remainder misses a surface term at the hard
-sphere. At the potential sphere the interpolated radial wave leaves the
-free continuation with the wrong higher derivatives. Neither fact
+defects in the original split. A finite Fourier remainder misses a
+surface term at the hard sphere. At the potential sphere the interpolated
+radial wave leaves the free continuation with the wrong higher derivatives. Neither fact
 determines the fifth derivative or the cost of approximating the density.
 
 ## 1. Formulas
@@ -22,7 +22,7 @@ $t_q=|q|^2/2$, $R_i=(t_q-\epsilon_i)^{-1}$ and
 $\delta_i=\epsilon_i-\epsilon_*$. The negative splitting energy
 $\epsilon_*$ is not the reference constant $V_0$. Let $F$ contain the
 Fourier surface factors, $B_*$ the projected real layer trace, and
-$C_i$ the inverse boundary matrix. For retained modes,
+$C_i$ the inverse boundary matrix. For retained modes in the default split,
 
 ```math
 \begin{aligned}
@@ -155,6 +155,92 @@ a fourth distinct energy node annihilates the quadratic kink moment;
 it does not repair the other terms. These statements concern identities,
 not the numerics of a recalculated basis.
 
+#### First moment at finite cutoffs
+
+Use a star dot for the energy derivative of a reference quantity
+**before** normalization, and a node dot for differentiation in
+$\epsilon_i$ with $\epsilon_*$ fixed. Factor the residual rather than
+subtract nearly equal resolvents:
+
+```math
+\begin{aligned}
+d_i&=R_i-R_*-\delta_iR_*^2=\delta_i^2 R_iR_*^2,\\
+\dot d_i&=R_i^2-R_*^2=\delta_i R_i R_* (R_i+R_*),\\
+B_i&=B_*+\delta_i\dot B_*+
+ \Omega^{-1}F^\dagger\,\mathrm{diag}(d_i)F,\\
+\dot B_i&=\dot B_*+\Omega^{-1}F^\dagger\,\mathrm{diag}(\dot d_i)F,\\
+C_i&=B_i^{-1},\qquad \dot C_i=-C_i\dot B_i C_i,\\
+S_i&=a j'_i(a)/j_i(a)-2a^{-1}C_i,\\
+\dot S_i&=a\frac{\dot j'_i(a)j_i(a)-j'_i(a)\dot j_i(a)}{j_i(a)^2}
+          +2a^{-1} C_i\dot B_i C_i,\\
+\Phi_i(x)&=\left(W_*(x)+\delta_i\dot W_*(x)
+ +\Omega^{-1}\sum_q e^{iq\cdot x}d_i F_q\right)C_i .
+\end{aligned}
+```
+
+The divided difference of $B$ at two nodes has the same real term
+$\dot B_*$ and reciprocal weight $R_i R_j-R_*^2$. Neither derivative
+can replace $\dot B_*$ by a truncated Fourier sum of $R_*^2$.
+At $\delta_i=0$ the two splits agree in value, not generally in node
+derivative. For each image
+
+```math
+\dot W_*=-2Y\left(\dot j_*(r_{<})h_*(r_{>})
+                     +j_*(r_{<})\dot h_*(r_{>})\right).
+```
+
+The Wronskian is energy independent, so the differentiated source has
+zero slope jump. At order $m$ the missing-layer coefficient is now
+$p_m(\epsilon_*)+\delta_i\dot p_m(\epsilon_*)-p_m(\epsilon_i)$.
+This vanishes **at each node** for $m=3,4$ and equals $-4\delta_i^2$
+at five. The intrinsic terms through four still require the three-node
+moments. Differentiating a normalized orbital instead would also
+differentiate its source strength.
+
+#### Differentiating the finite real trace
+
+Write $\kappa=\sqrt{-2\epsilon_*}$, $\dot\kappa=-1/\kappa$.
+For row $A$, column $B$ and translated angular channel $c$ define
+$p=\ell_A+\ell_B-\ell_c$. In the bare matrix $H$, the self term is
+$P_\ell=(-1)^\ell\kappa^{2\ell+1}$ on the diagonal. Each nonzero
+displacement $d=R_A-R_B-T$ contributes
+
+```math
+\begin{aligned}
+H_{AB}^{Tc}&=g_{ABc} \kappa^p h_c(|d|),\\
+\dot H_{AB}^{Tc}&=g_{ABc}\kappa^p
+ \left(\dot h_c(|d|)+\frac{p}{2\epsilon_*}h_c(|d|)\right),\\
+g_{ABc}&=4\pi(-1)^{\ell_B-\ell_c}
+ \mathcal G_{ABc}Y_c(\hat d)e^{ik\cdot T},\qquad
+\dot P_\ell=\frac{2\ell+1}{2\epsilon_*}P_\ell .
+\end{aligned}
+```
+
+Here $\mathcal G$ is the real Gaunt integral; retain nonnegative even
+$p$. With diagonal factors $j,h$ evaluated on the source spheres,
+$n=h-Pj$ and $\dot n=\dot h-\dot Pj-P\dot j$,
+
+```math
+B_*=-2(jHj+jn),\qquad
+\dot B_*=-2(\dot jHj+j\dot Hj+jH\dot j+\dot j n+j\dot n).
+```
+
+In particular the two self terms combine to $-2jh$ and their derivatives
+to $-2(\dot jh+j\dot h)$. The regular series term of order $k$ in
+energy differentiates with multiplier $k/\epsilon_*$; for the decaying
+wave $h_0=-e^{-\kappa r}/r$ and $\dot h_0=-e^{-\kappa r}/\kappa$.
+Differentiate the recurrence for higher degrees, including its powers
+of $\kappa$. At the center only $j_0(0)=1$ survives, with zero energy
+derivative.
+
+At fixed angular degree the real derivative thus carries an extra
+factor of order distance in the far field. Truncating translations
+by $|T|$ is not truncating by source distance: the displacement of
+the target within or beyond the cell matters. Use identical images
+for the trace and point layer, include every touching source, and
+check omitted images and Bloch wrap separately from the finite-mode
+identity. A finite translation list is not exactly Bloch covariant.
+
 ### 1.3 Potential sphere and the radial split at both seams
 
 At $s$ the layer is smooth. Only the shell terminates:
@@ -230,6 +316,15 @@ before spatial averaging. The own row uses the normalized partial
 wave at $s$, neither the vanishing augmentation nor the total orbital.
 
 ## 2. Algorithms
+
+For the first moment, construct both real traces once per Bloch vector.
+At each energy form the matched boundary, slope and their derivatives
+before constructing kinks, divided differences and the reference
+Hamiltonian and overlap. Synthesize the two unnormalized layers once
+per point block, apply the node weights, then contract with the same
+inverse used by the reciprocal part. Recompute the augmented matrix
+corrections, bands, occupations and density; changing only the density
+sampler is not this construction.
 
 ### 2.1 Separate measurement from attribution
 
@@ -320,6 +415,23 @@ the first-order system on a shell panel is
 ## 3. Implementation
 
 ### 3.1 Bindings and consequences of changes
+
+`NmtoScfSettings.usw_split` and `PeriodicUswGeometry.usw_split` select
+`reference` (default) or `first-moment`. The TOML key is `usw-split`
+under `[task.scf.nmto]`. The checkpoint recipe records
+`nmto.recipe.usw_split`. This is a choice of envelope, not a new
+full-potential route. The original untagged diamond archive is identified
+by its digest and uses `reference`. New archives record their split;
+replay uses that tag, not the caller's current settings.
+
+`reference_values` returns the original point-by-channel layer or,
+for `first-moment`, a pair stacked before the point axis, with the
+optional Bloch-vector axis still first. Shared windows carry the
+additional trace derivative and both sphere-factor derivatives only
+for the moment split. Node arrays retain the full Fourier coefficients
+$R_i F_q C_i/\Omega$; `evaluate_energy_nodes` applies $\delta_iR_*$
+or $(\delta_iR_*)^2$ before the same batched transform. The following
+diagnostic tables refer to the **original** frozen split, not a new solve.
 
 | Source | Current contract | What a change would affect |
 |---|---|---|
