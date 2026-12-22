@@ -237,12 +237,17 @@ class PeriodicNmtoBasisEvaluator:
             hard_radius = float(self.muffin_tin_radii[site])
             for l, local_channels in channel_groups:
                 radial = self.radial_samples[(site, l)]
-                clipped = np.clip(radii, radial.mesh_radii[0], radial.mesh_radii[-1])
+                r0 = radial.mesh_radii[0]
+                clipped = np.clip(radii, r0, radial.mesh_radii[-1])
                 boundary = radial.boundary_values[:, None]
                 atomic_large = radial.large_interpolant(clipped) / boundary
                 atomic_small = radial.small_interpolant(clipped) / boundary
                 tangential = radial.tangential_interpolant(clipped) / boundary
-                if l > 0:
+                if l > 0 and radial.inverse_speed_of_light == 0.0:
+                    # Regular Schrödinger waves vanish as r**l below the first knot.
+                    inner = radii < r0
+                    atomic_large[:, inner] *= (radii[inner] / r0) ** l
+                elif l > 0:
                     atomic_large[:, origin] = 0.0
                 if l != 1:
                     atomic_small[:, origin] = 0.0
