@@ -54,9 +54,10 @@ def _symmetry_charts(
         translation = ev.symmetry.translations[operation]
         image = (endpoints - translation) @ inverse_rotation
         limit = np.mod(image, 1.0)
-        # The fixed endpoints and diamond translations have exact dyadic
-        # coordinates. Select 1 rather than 0 at an integer approached below.
-        limit[(limit == 0.0) & (inward @ inverse_rotation < 0.0)] = 1.0
+        # Symmetry translations can move a dyadic face by a few ulps.
+        # On either side of the integer, use the direction of approach.
+        on_face = np.abs(image - np.rint(image)) <= 8 * np.finfo(image.dtype).eps
+        limit[on_face] = (inward @ inverse_rotation < 0.0)[on_face]
         chart = np.concatenate((np.mod((fractional - translation) @ inverse_rotation, 1.0),
                                 limit))
         charts.append(chart @ ev.direct_lattice)
