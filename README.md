@@ -11,6 +11,26 @@ a reusable computational library and its applications: `libmuffintin` is
 the underlying library, while `pymuffintin` provides the Python-facing
 application layer.
 
+## Production workflows
+
+For a first calculation, follow the
+[diamond NMTO example](doc/06_regional_nmto_scf.md#31-from-an-atomic-start-to-a-restart).
+It starts with a neutral atomic density and ends with a restart checkpoint.
+For exchange on **fixed** scalar orbitals, start with
+[the native MPB example](doc/07_fixed_orbital_exchange.md#32-concrete-construction-and-use).
+These are separate entry points: the exchange adapter consumes native
+product inputs, not the bands returned by the NMTO solver.
+
+| Question | Derivation and implementation |
+|---|---|
+| How are overlapping wells fitted to a regional potential? | [01. Continuous constrained OMT fit](doc/01_continuous_omt_fit.md) |
+| How do slopes and orbital samples share one Bloch boundary problem? | [02. Periodic unitary spherical waves](doc/02_periodic_spherical_waves.md) |
+| How do radial fluxes and energy nodes determine the basis, Hamiltonian and overlap? | [03. From hard-sphere flux to NMTOs](doc/03_kink_to_nmto.md) |
+| Which derivatives match at the hard and potential spheres? | [04. Radial seams of NMTO orbitals and density](doc/04_periodic_nmto_seams.md) |
+| Which potential is subtracted from each orbital piece? | [05. Full-potential matrix correction](doc/05_full_potential_matrix.md) |
+| How are bands filled, charge projected, and convergence and restart defined? | [06. Regional NMTO SCF](doc/06_regional_nmto_scf.md) |
+| Which orbital is occupied in the Fock contraction, and where do the weights enter? | [07. Fixed-orbital exchange](doc/07_fixed_orbital_exchange.md) |
+
 ## Boundary
 
 The native computational kernels and bindings belong to `libmuffintin`;
@@ -37,7 +57,7 @@ stays pinned on the schema version rather than on `libmuffintin`'s internal
 object model. See `libmuffintin`'s
 [doc 21](https://github.com/weiyiguo9/libmuffintin/blob/main/doc/21_python_binding_and_export_schema.md)
 for the schema and the pair-column convention
-$k\,N_{\mathrm{orb}}^2 + i\,N_{\mathrm{orb}} + j$ used throughout.
+$`k\,N_{\mathrm{orb}}^2 + i\,N_{\mathrm{orb}} + j`$ used throughout.
 
 ## Modules
 
@@ -254,10 +274,10 @@ All kernel calls use the total density appropriate to the term; the native
 energy output is already an energy per volume. The pointwise potential
 uses the full density regardless of the integration windows.
 
-## MTO interpolation laboratory
+## MTO interpolation and periodic NMTO
 
 `pymuffintin.mto` implements the pure-Python
-[Nohara--Andersen](https://arxiv.org/abs/1604.08097) value-and-derivative
+[Nohara–Andersen](https://arxiv.org/abs/1604.08097) value-and-derivative
 construction. `usw` builds bare
 real-harmonic structure matrices, screens them by real-space cluster
 inversion, evaluates unitary spherical waves, and provides the periodic Bloch
@@ -317,6 +337,9 @@ separate from `angular-points` used for the atomic-start grid. Select
 
 ### Production recipe
 
+For a complete input, the order of the SCF update and the meaning of the
+returned histories, see [doc 06](doc/06_regional_nmto_scf.md).
+
 `run_nmto_scf` executes exactly one construction, and every checkpoint it
 writes records it as `nmto.recipe.*` annotations (see `recipe_annotations`),
 so two "FP-NMTO" results can be told apart without reading the call chain.
@@ -349,7 +372,7 @@ the sampled OMT fit.
 | Sphere radii | one radius `a` per site plays every role: USW hard sphere, kink sphere, augmentation partition, regional-field boundary | the same `a`, plus potential radii `s >= a` that may overlap |
 | Radial functions | native solve to `a`; kink jets at `a` | native solve of the well to `s`; free continuation `u0` back to `a` matching value and mass-weighted flux at `s`; kink jets from `u0` at `a` |
 | Augmentation | own active partial wave inside the own hard sphere, envelope elsewhere | additionally `(u-u0)/u0(a)` on every shell, additive across overlapping shells and into other hard spheres |
-| Full-potential matrix | direct quadrature of `V - V_ref` per orbital piece | the same, with `V - V0 - v_R` for every well piece wherever it lives; the `-v_R` shell terms use Gauss–Legendre on native radial panels times the sphere angular rule |
+| [Full-potential matrix](doc/05_full_potential_matrix.md) | subtract the spherical well between active large components; small components see the nonspherical field | with extended wells, subtract each own well against its radial ket and the complete bra; integrate shell tails on native radial panels |
 | Envelope, kink matrix, NMTO order, Löwdin, density, Coulomb | periodic hard-sphere USW; unchanged | unchanged |
 
 `fit_omt_shells` fits $V_0$ and one degree-seven polynomial per active
@@ -385,10 +408,10 @@ mass-weighted flux match allows a slope change and the small-component
 density ends at the outer boundary. The numerical continuity probe tests
 only the density and its first two derivatives in the Schrödinger case.
 
-The reference Hamiltonian and overlap still come from the kink formalism,
+The reference Hamiltonian and overlap still come from the [kink formalism](doc/03_kink_to_nmto.md),
 which treats each shell function as an exact solution of its own well. In
 an overlap region that is Andersen's usual OMTA approximation, of second
-order in the potential overlap; the explicit `V - V_ref` matrix corrects the
+order in the potential overlap; the explicit matrix correction addresses the
 potential, not that kinetic-energy error. Hard spheres must not overlap in
 either recipe. Results carry `nmto.scf.reference_constant_hartree`, the fit
 RMS `nmto.scf.reference_fit_rms_hartree`, the nearest-neighbour distance,

@@ -4,6 +4,10 @@ The fitted quantity is the **sum** of a constant and all periodic wells.
 Only the contribution of a site's own well plus the constant is pinned
 inside its hard sphere. A neighbour's tail can still enter that sphere.
 
+The fitted constant and wells supply the [radial boundary data](03_kink_to_nmto.md).
+The [full-potential matrix](05_full_potential_matrix.md) subtracts each well
+on its own orbital piece, not the total fit residual on every orbital.
+
 The original sampled fit imposed these pins but minimized a weighted
 sum on the full-potential **matrix** grid. A shell panel could have few or no grid
 points despite having positive volume. The resulting sample gain could
@@ -19,7 +23,7 @@ how densely the radial solver samples it.
 
 Use Cartesian coordinates in bohr, potentials in Hartree, a cell $C$ of
 volume $\Omega$ and the real inner product
-$\langle f,g\rangle=\int_C f g\,d^3x$. For site $R$ and lattice translation
+$`\langle f,g\rangle=\int_C f g\,d^3x`$. For site $R$ and lattice translation
 $T$, write $r_{RT}=|x-R-T|$. The hard balls $H_{RT}$ of radii $a_R$ do
 not overlap. Let $I$ denote the interstitial indicator and $[f_R]$ the
 periodic sum of a radial function:
@@ -135,7 +139,7 @@ e=Y-L-V_0(I-P)-\sum_{Rj}c_{Rj}[b_{Rj}].
 
 The background variation is **$I-P$**, not $1$ or $I$ alone. Each
 own interior cancels the constant, and varying $V_0$ changes the
-Hermite part of each tail by $-H_0\,\delta V_0$. For the spherical mean
+Hermite part of each tail by $`-H_0\,\delta V_0`$. For the spherical mean
 $\bar e_R(r)$ of the periodic residual about $R$, stationarity of
 $\mathcal J$ therefore gives
 
@@ -153,7 +157,7 @@ $\mathcal J$ therefore gives
 §2, Eqs. (1)–(5)](https://arxiv.org/pdf/0808.0105#page=3) minimize the
 same volume error but vary the entire radial well and the constant
 independently. Their variations give $\bar e_R(r)=0$ almost everywhere
-in the well and $\int_C e\,d^3x=0$. Here only the free shell moments
+in the well and $`\int_C e\,d^3x=0`$. Here only the free shell moments
 vanish, and the second equation above replaces the zero-mean condition.
 Imposing that condition as well would change the constrained problem.
 
@@ -183,7 +187,7 @@ RMS is $\sqrt{\langle e,e\rangle/\Omega}$, with
 +\langle L,L\rangle-2z^{\mathsf T}d+z^{\mathsf T}Gz.
 ```
 
-With no shells the only equation is $|I|V_0=\int_{I=1}U\,d^3x$.
+With no shells the only equation is $`|I|V_0=\int_{I=1}U\,d^3x`$.
 This is a limit of the same fit, not an alternative equation for a
 poorly conditioned shell. Adding a common constant to $U$ and every
 $S_R$ shifts $V_0$ by that constant and leaves every $v_R$ unchanged.
@@ -201,8 +205,8 @@ conditioning.
 ### 1.5 Geometry and field moments
 
 Unfold one periodic sum onto the home shell. Concentric products reduce
-to $4\pi\int r^2 f(r)g(r)\,dr$. For two centres separated by $d>0$,
-the azimuth-integrated volume element is $2\pi rt\,dr\,dt/d$. On a
+to $`4\pi\int r^2 f(r)g(r)\,dr`$. For two centres separated by $d>0$,
+the azimuth-integrated volume element is $`2\pi rt\,dr\,dt/d`$. On a
 home panel $[p,q]$ and a second panel $[u,v]$ the product integral is
 
 ```math
@@ -261,7 +265,7 @@ contribution is
 ```
 
 Setting $w=(r-d)/t$ gives $\mu=-w+t(1-w^2)/(2d)$ and measure
-$2\pi r t^2\,dw\,dt/d$, regular even if the shell reaches the MT centre.
+$`2\pi r t^2\,dw\,dt/d`$, regular even if the shell reaches the MT centre.
 
 For any finite Fourier series $A$, integration outside the hard balls
 gives the remaining two global moments:

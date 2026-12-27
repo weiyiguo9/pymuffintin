@@ -1,4 +1,4 @@
-# Frozen-potential bcc Fe LAPW--NMTO comparison
+# Frozen-potential bcc Fe LAPW–NMTO comparison
 
 `fe_lapw_nmto.py` compares LAPW and NMTO band energies generated from the
 same `libmuffintin.CheckpointPhysics` frozen potential.  It is deliberately
@@ -174,10 +174,11 @@ density-projection provenance, and both periodic DMK potentials.
 loop directly from a TOML path or a prepared `NmtoScfInput`.  It consumes the
 method-neutral checkpoint structure, radial samples, regional density and
 potential kernels; it does not call the LAPW orbital solver and does not need a
-LAPW-converged potential.  With symmetry enabled it solves only the regular
-k-mesh representatives, uses orbit weights, projects the post-core regional
-density with the same active subgroup, and exposes a method-neutral restart
-checkpoint on the result.
+LAPW-converged potential. With symmetry enabled it solves only the regular
+mesh representatives and uses orbit weights. It projects the valence density
+with the active subgroup, normalizes it, then adds the core density.
+See [the diamond input and restart example](../doc/06_regional_nmto_scf.md#31-from-an-atomic-start-to-a-restart)
+for a calculation starting from the Python atomic-start producer above.
 
 ## Current numerical results
 

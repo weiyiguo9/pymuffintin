@@ -1,10 +1,14 @@
-# 02. Radial seams of periodic NMTO orbitals and density
+# 04. Radial seams of periodic NMTO orbitals and density
 
 The hard sphere and the potential sphere have different third derivative
 defects in the original split. A finite Fourier remainder misses a
 surface term at the hard sphere. At the potential sphere the interpolated
 radial wave leaves the free continuation with the wrong higher derivatives. Neither fact
 determines the fifth derivative or the cost of approximating the density.
+
+For the periodic layer and its projected trace see [doc 02](02_periodic_spherical_waves.md).
+[Doc 03](03_kink_to_nmto.md) derives the kink cancellation for general
+interpolation order; here the three-node case isolates the radial jumps.
 
 ## 1. Formulas
 
@@ -19,8 +23,8 @@ branches fixed; a ray crossing several interfaces is a separate problem.
 
 At fixed Bloch vector $k$ write $\epsilon_i=E_i-V_0$, $q=k+G$,
 $t_q=|q|^2/2$, $R_i=(t_q-\epsilon_i)^{-1}$ and
-$\delta_i=\epsilon_i-\epsilon_*$. The negative splitting energy
-$\epsilon_*$ is not the reference constant $V_0$. Let $F$ contain the
+$`\delta_i=\epsilon_i-\epsilon_*`$. The negative splitting energy
+$`\epsilon_*`$ is not the reference constant $V_0$. Let $F$ contain the
 Fourier surface factors, $B_*$ the projected real layer trace, and
 $C_i$ the inverse boundary matrix. For retained modes in the default split,
 
@@ -35,8 +39,8 @@ B_i &= B_*+\Omega^{-1} F^\dagger
 
 Rows of orbitals multiply matrices on the **right**. For one source
 image $(R,T)$ let $Y$ denote its row of real harmonics, including
-$e^{ik\cdot T}$ and zeros on other sites. Its part of $W_*$ is
-$-2Y j_*(r_{<})h_*(r_{>})$, with $r_{<}=\min(r,a)$ and $r_{>}=\max(r,a)$.
+$e^{ik\cdot T}$ and zeros on other sites. Its part of $`W_*`$ is
+$`-2Y j_*(r_{<})h_*(r_{>})`$, with $r_{<}=\min(r,a)$ and $r_{>}=\max(r,a)$.
 The regular and decaying waves have $jh'-j'h=1/r^2$. Radial factors
 on the source channels are diagonal. Write $\tilde u_i$ for the one
 large-component spline across the entire mesh and $b_i=u_{0i}(a)$
@@ -136,9 +140,9 @@ $F_5$ includes the linear part of $p_5$ as well. At any simple interior
 quintic knot a fifth jump is possible, not mandatory. It is the difference
 of adjacent constant fifth derivatives; the knot at $a$ is no exception.
 
-A first energy moment in the unnormalized real layer replaces $W_*$
-by $W_*+\delta_i\partial_\epsilon W_*$. The reciprocal residual becomes
-$\delta_i^2 R_i R_*^2$; the trace and its energy derivative must use
+A first energy moment in the unnormalized real layer replaces $`W_*`$
+by $`W_*+\delta_i\partial_\epsilon W_*`$. The reciprocal residual becomes
+$`\delta_i^2 R_i R_*^2`$; the trace and its energy derivative must use
 the identical split. This removes $F_3,F_4$ and leaves
 
 ```math
@@ -179,8 +183,8 @@ S_i&=a j'_i(a)/j_i(a)-2a^{-1}C_i,\\
 ```
 
 The divided difference of $B$ at two nodes has the same real term
-$\dot B_*$ and reciprocal weight $R_i R_j-R_*^2$. Neither derivative
-can replace $\dot B_*$ by a truncated Fourier sum of $R_*^2$.
+$`\dot B_*`$ and reciprocal weight $`R_i R_j-R_*^2`$. Neither derivative
+can replace $`\dot B_*`$ by a truncated Fourier sum of $`R_*^2`$.
 At $\delta_i=0$ the two splits agree in value, not generally in node
 derivative. For each image
 
@@ -191,7 +195,7 @@ derivative. For each image
 
 The Wronskian is energy independent, so the differentiated source has
 zero slope jump. At order $m$ the missing-layer coefficient is now
-$p_m(\epsilon_*)+\delta_i\dot p_m(\epsilon_*)-p_m(\epsilon_i)$.
+$`p_m(\epsilon_*)+\delta_i\dot p_m(\epsilon_*)-p_m(\epsilon_i)`$.
 This vanishes **at each node** for $m=3,4$ and equals $-4\delta_i^2$
 at five. The intrinsic terms through four still require the three-node
 moments. Differentiating a normalized orbital instead would also
@@ -269,7 +273,7 @@ well, not the sum of neighboring tails:
 ```
 
 For a reproducible **fixed-data** split, evaluate the ODE jump with the
-stored value at $b\in\{a,s\}$ and use the clamped MT interpolation
+stored value at $`b\in\{a,s\}`$ and use the clamped MT interpolation
 convention of doc 01 for $S$. Define
 
 ```math
@@ -294,7 +298,7 @@ does not identify the causal response to changing a fitted well.
 
 Let $\psi_j=\partial_r^j\psi$ for $j=0,1,2$ denote the common full traces.
 Let $d_m$ be the orbital jump of **one** source including $Y$. Define
-$\langle d,u\rangle=2\,\mathrm{Re}\sum_k w_k d_k P_k u_k^\dagger$,
+$`\langle d,u\rangle=2\,\mathrm{Re}\sum_k w_k d_k P_k u_k^\dagger`$,
 with unweighted occupied matrices $P_k$ and Brillouin weights $w_k$.
 Apply the spatial symmetry average to each result, rotating the ray
 as well as the point. The source contributions are
@@ -311,7 +315,7 @@ as well as the point. The source contributions are
 Two discontinuous factors cannot occur together before order six,
 so summing sources is exact through five. The orbital fourth-to-third
 ratio is not the density ratio. The model term at $s$ is
-$-4v'''(s^-)\,\mathrm{Re}\sum_k w_k\psi_{\mathrm{own},k}P_k\psi_{0,k}^\dagger$
+$`-4v'''(s^-)\,\mathrm{Re}\sum_k w_k\psi_{\mathrm{own},k}P_k\psi_{0,k}^\dagger`$
 before spatial averaging. The own row uses the normalized partial
 wave at $s$, neither the vanishing augmentation nor the total orbital.
 
@@ -341,7 +345,7 @@ sampler is not this construction.
    rows of section 1 and contract with the common low traces. Compare both the
    component identities and the contracted totals.
 4. For an octree estimate keep signed, direction-dependent jumps. A local
-   term is $[n^{(m)}](r-b)_+^m/m!$. A centered planar cut gives neither
+   term is $`[n^{(m)}](r-b)_+^m/m!`$. A centered planar cut gives neither
    a bound for curved, off-center cuts nor an estimate of all smooth
    variation over a leaf. Distinct seams, the radial knots and the
    nuclear cusp have different supports.
@@ -429,8 +433,8 @@ for `first-moment`, a pair stacked before the point axis, with the
 optional Bloch-vector axis still first. Shared windows carry the
 additional trace derivative and both sphere-factor derivatives only
 for the moment split. Node arrays retain the full Fourier coefficients
-$R_i F_q C_i/\Omega$; `evaluate_energy_nodes` applies $\delta_iR_*$
-or $(\delta_iR_*)^2$ before the same batched transform. The following
+$R_i F_q C_i/\Omega$; `evaluate_energy_nodes` applies $`\delta_iR_*`$
+or $`(\delta_iR_*)^2`$ before the same batched transform. The following
 diagnostic tables refer to the **original** frozen split, not a new solve.
 
 | Source | Current contract | What a change would affect |
