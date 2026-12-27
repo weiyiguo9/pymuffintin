@@ -8,10 +8,25 @@ for a smoother residual (B).
 
 ## 1. The source of the periodic Poisson problem
 
-The spheres are smooth. What can lose smoothness is the **electron
-density across a sphere**. Muffin-tin (MT) orbitals join an atomic
-radial solution to an extended wave. The spheres mark changes of
-representation, not boundaries of the Poisson domain.
+In a periodic cell $\Omega$, place a nonoverlapping ball of radius $a_R$
+around each nucleus $R$, including periodic images. These balls form the
+**muffin-tin (MT) region**. The **interstitial** is everything left over.
+With lattice translations $T$ in $\Lambda$, the partition is
+
+```math
+B_R=\left\{x\in\Omega:\min_{T\in\Lambda}\lVert x-R-T\rVert\le a_R\right\},
+\qquad
+\Omega_{\mathrm{MT}}=\bigcup_R B_R,
+\qquad
+\Omega_{\mathrm{I}}=\Omega\setminus\Omega_{\mathrm{MT}} .
+```
+
+The hard radius $a_R$ determines where an atomic radial solution joins
+an extended wave. The potential radius $s_R$ determines how far the
+site's **reference well** extends. In overlapping MT (OMT) a well can
+extend into the interstitial and even into a neighboring ball without
+changing the partition. Neither region imposes a shape on the physical
+density. Poisson's equation is posed on the whole cell.
 
 Let $n_v$ be the valence electron density. At site $R$, let $p_R$ be the
 valence contribution treated locally and $g_R$ a smooth charge matching
@@ -32,35 +47,53 @@ not potential errors: the inverse Laplacian damps high frequencies.
 
 ### 1.1 Where regularity is lost
 
-Consider one site, away from other interfaces, in the nonrelativistic
-three-energy NMTO basis. Write $a$ for its hard radius, $s$ for the
-outer radius of its reference well and $[f]=f(r^+)-f(r^-)$ for an
-outward jump. The sketches show the **reference potential**, not the
-density. Shading marks geometrically cut cells, not refinement flags.
+The spheres are smooth; derivatives of the density across them need
+not be. Consider one site in the nonrelativistic three-energy NMTO
+basis. Drop the site index on $a$ and $s$ and write $[f]=f(r^+)-f(r^-)$
+for an outward jump away from other interfaces. The sketches show the
+reference potential, not the density. Shading marks geometrically cut
+cells, not refinement flags.
 
 ![A step at the hard radius in spherical MT, a smooth OMT tail, and a grid slice cut by both OMT interfaces](figures/08_nmto_interfaces.svg)
 
-**Spherical MT: a step in the reference potential.** The spherical
-potential $S_R$ ends at $s=a$. Its boundary value need not equal the
-interstitial constant $V_0$. For a continuous radial channel $u_i$ at
-energy $E_i$, the Schrödinger equation in atomic units gives
+**Radial channels.** Around one nucleus, expand the wave at energy $E_i$
+in spherical harmonics. In each term $u_i(r)Y_{\ell m}(\hat r)$ the
+angular dependence is known. The radial amplitude $u_i$ solves a
+one-dimensional Schrödinger equation in the spherical well (atomic units):
 
 ```math
 u_i'' + \frac{2}{r}u_i' =
-\left(\frac{\ell(\ell+1)}{r^2}+2(V-E_i)\right)u_i,
-\qquad
+\left(\frac{\ell(\ell+1)}{r^2}+2(V-E_i)\right)u_i .
+```
+
+**Kink cancellation.** At the hard sphere the atomic and extended waves
+match in value, but their normal derivatives can differ. Such a *kink*
+would give a surface delta in the distributional Laplacian. The matrix
+$K_i$ collects these slope jumps in the active channels, with each row
+scaled by $a^2/2$. The [NMTO construction](03_kink_to_nmto.md)
+combines the three energy samples with matrix weights $L_i$ chosen to
+preserve the boundary values and cancel the kinks, respectively:
+
+```math
+\sum_i L_i=I,\qquad \sum_i K_iL_i=0 .
+```
+
+**Spherical MT: a step in the reference potential.** The interior
+potential $S_R$ ends at $s=a$. Its boundary value need not equal the
+exterior constant $V_0$. Subtracting the two radial equations at $a$ gives
+
+```math
 [u_i'']_a = -\frac{2}{a}[u_i']_a + 2\big(V_0-S_R(a^-)\big)u_i(a).
 ```
 
-The [NMTO combination](03_kink_to_nmto.md) cancels the slope jumps,
-but not the potential step multiplying the boundary value. The orbital
-and hence the density are generally only $C^1$ there.
+The first term cancels in the NMTO sum. The second survives precisely
+because the boundary value is preserved. The orbital and hence the
+density are generally only $C^1$ there.
 
-**Overlapping MT (OMT): two joins even with a smooth well.** The hard
-spheres remain disjoint. The wells extend beyond $a$ to $s$ and may
-overlap. The [fitted tail](01_continuous_omt_fit.md) matches the
-value and first two derivatives at both ends. This removes the potential
-step, but the sampled orbital still has two distinct sources of error:
+**OMT: two joins even with a smooth well.** Between $a$ and $s$ the
+[fitted tail](01_continuous_omt_fit.md) matches the value and first two
+derivatives of the interior potential at $a$ and of the constant at $s$.
+This removes the potential step, but two distinct defects remain:
 
 | Interface | Why a third derivative can jump |
 |---|---|
@@ -74,7 +107,36 @@ the Fourier remainder. It repairs the hard-sphere defect, not the
 outer radial interpolation. [Doc 04](04_periodic_nmto_seams.md) derives
 both jumps.
 
-### 1.2 What a Cartesian leaf sees
+### 1.2 The octree and its Chebyshev leaves
+
+The root is the entire periodic cube of side $L$. Bisecting a box along
+all three axes gives eight children. A **leaf** is a box not split
+further; at level $q$ its width is $h=L/2^q$. The leaves partition the
+cell independently of the spheres. Leaves touching at a face, edge or
+corner, including across periodic boundaries, differ by at most one
+level (2:1 balance).
+
+On a leaf $B$ centered at $c_B$, sample the density at the tensor
+product of the $p$ roots of the first-kind Chebyshev polynomial $T_p$:
+
+```math
+t_j=-\cos\frac{(2j+1)\pi}{2p},\qquad j=0,\ldots,p-1,
+\qquad x_{ijk}=c_B+\frac{h}{2}(t_i,t_j,t_k).
+```
+
+A separable DCT-II gives the coefficients of one polynomial per leaf:
+
+```math
+P_B(x)=\sum_{i,j,k=0}^{p-1} C^B_{ijk}
+T_i(\xi_1)T_j(\xi_2)T_k(\xi_3),
+\qquad \boldsymbol{\xi}=2(x-c_B)/h .
+```
+
+At $p=12$ this means 1,728 samples and degree at most 11 **per axis**.
+There is no matching constraint between leaves and no second polynomial
+on the other side of a sphere cutting the same leaf.
+
+### 1.3 What a cut leaf sees
 
 Let $d$ be signed distance along the outward normal. If all lower
 derivatives of the occupied orbitals match, the possible density jump
@@ -115,12 +177,14 @@ The [paired study](https://github.com/weiyiguo9/libmuffintin/blob/426a9960b63201
 used pymuffintin `828c9f8` and two frozen first-step OMT solutions for
 [eight-carbon diamond](../tests/data/bdmk/README.md), not a comparison
 with spherical MT. Both used the same 27 periodic images, four MPI ranks,
-12 first-kind Chebyshev nodes per axis and a maximum depth of six.
-The [refinement rule](../src/pymuffintin/coulomb/projection.py) marks a
-leaf if the RMS of its polynomial tail (degree 10 or 11 in at least
-one coordinate) exceeds $10^{-7}$. Each tree was
-compared with its own direct orbital evaluation at independent points
-at least $0.2a_R$ from each nucleus. The relative peak error divides
+order $p=12$ and a maximum depth of six. The
+[refinement rule](../src/pymuffintin/coulomb/projection.py) keeps modes
+of degree 10 or 11 in at least one coordinate to form the tail $P_B^{\mathrm{tail}}$.
+It marks a leaf when the volume-normalized norm
+$`\lvert B\rvert^{-1/2}\lVert P_B^{\mathrm{tail}}\rVert_{L^2(B)}`$
+exceeds $10^{-7}$. Each tree was compared with its own direct orbital
+evaluation at independent points at least $0.2a_R$ from each nucleus.
+The relative peak error divides
 the largest absolute error by the largest reference density on that set.
 
 | Input to A | Leaves | Projection time | Relative $L^2$ error | Relative peak error |
