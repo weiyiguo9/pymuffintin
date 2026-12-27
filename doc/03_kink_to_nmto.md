@@ -108,17 +108,16 @@ D=G[X]=\sum_i w_i G_i,\qquad L_i=w_i G_iD^{-1}.
 
 If $\phi_i(x)$ is a row of augmented channel functions, the NMTO row is
 $\chi(x)=\sum_i\phi_i(x)L_i$. Two identities explain the order of the
-factors. The matrices sum to the identity, and $K_iL_i=w_iD^{-1}$.
-Since the divided difference of a polynomial of degree less than $N$
-vanishes,
+factors: $\sum_i L_i=I$ and $K_iL_i=w_iD^{-1}$. The divided difference
+of order $N$ vanishes on lower powers of the energy and equals one on
+$E^N$. Thus
 
 ```math
-\sum_i L_i=I,\qquad
-\sum_i E_i^m K_iL_i=
-\begin{cases}
-0,&0\le m<N,\\
-D^{-1},&m=N .
-\end{cases}
+\sum_i E_i^m K_iL_i=0,\qquad 0\le m\lt N,
+```
+
+```math
+\sum_i E_i^N K_iL_i=D^{-1}.
 ```
 
 Thus the lower energy moments of the kink cancel. Placing $D^{-1}$ on
