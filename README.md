@@ -126,7 +126,9 @@ from the grid is accepted only if `fractional_positions` proves that
 the exact shift permutes sites within their crystallographic orbits.
 `translation_correction` reports the largest fractional adjustment.
 
-**Periodic NMTO octree projection is unaccepted.** Its acceptance gate
+**Whole-valence NMTO projection is test-only.** See
+[doc 08](doc/08_nmto_dmk_routes.md) for the measured cost, local
+subtraction and the effect of smoother orbitals. The acceptance gate
 `G-BDMK-1v2` failed on the earlier fixture, which predates the continuous
 OMT fit: the next partition required 8,352 leaves against a budget of
 4,096. The gate has not been rerun on the current fixture.
